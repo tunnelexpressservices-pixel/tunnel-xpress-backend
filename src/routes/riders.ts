@@ -13,6 +13,9 @@ import { emitDeliveryStatus, emitNotification, notifyAdmins } from '../socket';
 
 const router = Router();
 
+// Riders can't go online, see or accept jobs until an admin approves their KYC.
+const NOT_APPROVED = "Your rider verification hasn't been approved yet. Complete verification in the app — you can accept deliveries once our team approves it.";
+
 router.use(authenticate);
 
 /** Resolve (or lazily create) the RiderProfile for the logged-in user. */
@@ -22,7 +25,7 @@ async function getRiderProfile(userId: string) {
     // Auto-provision a profile for seeded/role=RIDER users that lack one.
     const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
     if (!user || user.role !== 'RIDER') return null;
-    profile = await prisma.riderProfile.create({ data: { userId, isApproved: true, availability: 'ONLINE' } });
+    profile = await prisma.riderProfile.create({ data: { userId, isApproved: false, availability: 'OFFLINE' } });
   }
   return profile;
 }
@@ -62,6 +65,7 @@ router.get(
   asyncHandler(async (req: Request, res: Response) => {
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
+    if (!profile.isApproved) return res.json({ success: true, data: [] });
 
     const orders = await prisma.delivery.findMany({
       where: {
@@ -102,6 +106,8 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
+
+    if (!profile.isApproved) throw new AppError(NOT_APPROVED, 403);
 
     const delivery = await prisma.delivery.findUnique({ where: { id: String(req.params.id) } });
     if (!delivery) throw new AppError('Order not found', 404);
@@ -452,6 +458,7 @@ router.patch(
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
     const online = req.body?.online === true || req.body?.availability === 'ONLINE';
+    if (online && !profile.isApproved) throw new AppError(NOT_APPROVED, 403);
     const updated = await prisma.riderProfile.update({
       where: { id: profile.id },
       data: { availability: online ? 'ONLINE' : 'OFFLINE' },
@@ -474,33 +481,8 @@ router.get(
     const hasPayoutDetails = !!account && account.status === 'VERIFIED';
 
     if (range === 'paid') {
-      // The design has no manual "request payout" button — payouts are scheduled.
-      // Simulate the schedule: once payout details are verified, settle any
-      // pending earnings into a payout so they appear in the paid history.
-      if (hasPayoutDetails && account) {
-        const pending = await prisma.riderEarning.findMany({
-          where: { riderProfileId: profile.id, status: 'PENDING' },
-          select: { id: true, amount: true },
-        });
-        if (pending.length > 0) {
-          const amount = pending.reduce((s, e) => s + e.amount, 0);
-          const reference = `PO-${Date.now().toString(36).toUpperCase()}`;
-          const periodMonth = new Date().toISOString().slice(0, 7);
-          const payout = await prisma.payout.create({
-            data: { riderProfileId: profile.id, reference, amount, status: 'PAID', payoutAccountId: account.id, periodMonth, paidAt: new Date() },
-          });
-          await prisma.riderEarning.updateMany({
-            where: { riderProfileId: profile.id, status: 'PENDING' },
-            data: { status: 'PAID', payoutId: payout.id, paidAt: new Date() },
-          });
-          emitNotification(req.user!.userId, {
-            type: 'PAYMENT',
-            title: 'Payout sent',
-            body: `₦${amount.toLocaleString()} has been paid to your ${account.bankName} account (${account.last4}).`,
-          });
-        }
-      }
-
+      // Payouts are recorded here only when money has actually been sent
+      // (operations, or a future Paystack transfer job) — never simulated.
       const payouts = await prisma.payout.findMany({
         where: { riderProfileId: profile.id },
         orderBy: { createdAt: 'desc' },

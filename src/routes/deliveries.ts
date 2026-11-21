@@ -9,6 +9,7 @@ import { generateOrderTag, generateCode } from '../lib/generators';
 import { calculateDeliveryFee, estimateDeliveryTime, haversineDistance } from '../lib/pricing';
 import { emitDeliveryMessage, emitNotification, isUserInRoom } from '../socket';
 import { submitRating } from '../lib/ratings';
+import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { z } from 'zod';
 
 const router = Router();
@@ -252,10 +253,19 @@ router.post(
       data: { status: 'CANCELLED', cancelledAt: new Date() },
     });
 
-    // TODO: If already paid, trigger refund
-    // TODO: If rider assigned, notify rider via socket
+    // Paid orders are refunded in full (cancellation is only allowed before a
+    // rider is assigned, so no rider needs notifying).
+    const refund = await refundDeliveryPayment(delivery.id);
+    const refundNote = refundMessage(refund, delivery.totalFee);
+    if (refundNote) {
+      emitNotification(delivery.customerId, {
+        type: 'PAYMENT',
+        title: 'Order cancelled',
+        body: `Order ${delivery.orderTag} was cancelled. ${refundNote}`,
+      });
+    }
 
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: { ...updated, refund, refundMessage: refundNote } });
   })
 );
 

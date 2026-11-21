@@ -4,6 +4,7 @@ import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate, requireRole } from '../middleware/auth';
 import { emitDeliveryStatus, emitNotification, emitSupportMessage, isUserInRoom } from '../socket';
+import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -364,6 +365,7 @@ router.get(
         include: {
           user: { select: { firstName: true, lastName: true, email: true, phone: true, isActive: true } },
           earnings: { select: { amount: true } },
+          verification: true,
         },
       }),
     ]);
@@ -388,6 +390,26 @@ router.get(
           earnings: r.earnings.reduce((s, e) => s + e.amount, 0),
           verified: r.verificationStatus === 'APPROVED' || r.isApproved,
           active: r.user.isActive,
+          // Submitted KYC so the reviewer can match selfie ↔ ID before approving.
+          kyc: r.verification
+            ? {
+                status: r.verification.status,
+                submittedAt: r.verification.submittedAt,
+                fullName: r.verification.fullName,
+                dateOfBirth: r.verification.dateOfBirth,
+                homeAddress: r.verification.homeAddress,
+                idType: r.verification.idType,
+                idFrontUrl: r.verification.idFrontUrl,
+                idBackUrl: r.verification.idBackUrl,
+                selfieUrl: r.verification.selfieUrl,
+                permitType: r.verification.permitType,
+                permitNumber: r.verification.permitNumber,
+                permitExpiry: r.verification.permitExpiry,
+                permitUrl: r.verification.permitUrl,
+                plateNumber: r.verification.plateNumber,
+                vehiclePhotoUrl: r.verification.vehiclePhotoUrl,
+              }
+            : null,
         })),
       },
     });
@@ -398,13 +420,25 @@ router.get(
 router.patch(
   '/riders/:id/approve',
   asyncHandler(async (req: Request, res: Response) => {
-    const rider = await prisma.riderProfile.findUnique({ where: { id: String(req.params.id) } });
-    if (!rider) throw new AppError('Rider not found', 404);
-
-    await prisma.riderProfile.update({
-      where: { id: rider.id },
-      data: { isApproved: true, verificationStatus: 'APPROVED' },
+    const rider = await prisma.riderProfile.findUnique({
+      where: { id: String(req.params.id) },
+      include: { verification: { select: { id: true } } },
     });
+    if (!rider) throw new AppError('Rider not found', 404);
+    if (!rider.verification) {
+      throw new AppError("This rider hasn't submitted their ID and permit yet, so they can't be approved.", 400);
+    }
+
+    await prisma.$transaction([
+      prisma.riderProfile.update({
+        where: { id: rider.id },
+        data: { isApproved: true, verificationStatus: 'APPROVED' },
+      }),
+      prisma.riderVerification.update({
+        where: { id: rider.verification.id },
+        data: { status: 'APPROVED', reviewedAt: new Date() },
+      }),
+    ]);
     emitNotification(rider.userId, {
       type: 'SYSTEM',
       title: 'Verification approved',
@@ -457,11 +491,14 @@ router.patch(
       data: { status: 'CANCELLED', cancelledAt: new Date() },
     });
 
+    const refund = await refundDeliveryPayment(delivery.id);
+    const refundNote = refundMessage(refund, delivery.totalFee);
+
     emitDeliveryStatus(delivery.id, 'CANCELLED');
     emitNotification(delivery.customerId, {
       type: 'ORDER',
       title: 'Order canceled',
-      body: `Your order ${delivery.orderTag} was canceled by support. Contact us if you weren't expecting this.`,
+      body: `Your order ${delivery.orderTag} was canceled by support.${refundNote ? ' ' + refundNote : ''} Contact us if you weren't expecting this.`,
     });
     if (delivery.rider?.userId) {
       emitNotification(delivery.rider.userId, {
@@ -470,7 +507,7 @@ router.patch(
         body: `Order ${delivery.orderTag} has been canceled by support.`,
       });
     }
-    res.json({ success: true, data: { id: delivery.id, status: 'CANCELLED' } });
+    res.json({ success: true, data: { id: delivery.id, status: 'CANCELLED', refund } });
   })
 );
 
