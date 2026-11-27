@@ -21,6 +21,7 @@ import adminRoutes from './routes/admin';
 import riderRoutes from './routes/riders';
 import ratingRoutes from './routes/ratings';
 import bankRoutes from './routes/banks';
+import geocodeRoutes from './routes/geocode';
 import { verifyEmailTransport } from './lib/email';
 
 const app = express();
@@ -103,6 +104,7 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/riders', riderRoutes);
 app.use('/api/ratings', ratingRoutes);
 app.use('/api/banks', bankRoutes);
+app.use('/api/geocode', geocodeRoutes);
 
 // ─── ERROR HANDLING ─────────────────────────────────────
 

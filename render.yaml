@@ -40,6 +40,8 @@ services:
       - key: SMTP_FROM
         sync: false
       # Termii — add values once the sender ID is approved
+      - key: MAPBOX_TOKEN # address search (the app's public pk.* token)
+        sync: false
       - key: TERMII_API_KEY
         sync: false
       - key: TERMII_SENDER_ID

@@ -16,6 +16,21 @@ const router = Router();
 
 router.use(authenticate);
 
+// A mis-placed pin must never turn into a charge: both points have to be in
+// Nigeria and a sane distance apart before a fee is quoted or an order made.
+const MAX_DELIVERY_KM = parseFloat(process.env.MAX_DELIVERY_KM || '150');
+const inNigeria = (lat: number, lng: number) => lat >= 4 && lat <= 14 && lng >= 2.5 && lng <= 15;
+function tripDistanceKm(pickupLat: number, pickupLng: number, dropoffLat: number, dropoffLng: number): number {
+  if (!inNigeria(pickupLat, pickupLng) || !inNigeria(dropoffLat, dropoffLng)) {
+    throw new AppError("We couldn't place one of the addresses on the map. Please pick it again.", 400);
+  }
+  const km = haversineDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
+  if (km > MAX_DELIVERY_KM) {
+    throw new AppError(`That trip is about ${Math.round(km)} km. We can only deliver up to ${MAX_DELIVERY_KM} km for now — please check both addresses.`, 400);
+  }
+  return km;
+}
+
 // ─── CALCULATE DELIVERY FEE ─────────────────────────────
 
 router.post(
@@ -24,7 +39,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const { pickupLat, pickupLng, dropoffLat, dropoffLng, riderType } = req.body;
 
-    const distanceKm = haversineDistance(pickupLat, pickupLng, dropoffLat, dropoffLng);
+    const distanceKm = tripDistanceKm(pickupLat, pickupLng, dropoffLat, dropoffLng);
 
     // Apply rider type multiplier
     const riderMultiplier = riderType === 'VAN' ? 1.8 : riderType === 'CAR' ? 1.4 : 1.0;
@@ -63,10 +78,7 @@ router.post(
     const customerId = req.user!.userId;
 
     // Calculate distance & fee
-    const distanceKm = haversineDistance(
-      data.pickupLat, data.pickupLng,
-      data.dropoffLat, data.dropoffLng
-    );
+    const distanceKm = tripDistanceKm(data.pickupLat, data.pickupLng, data.dropoffLat, data.dropoffLng);
 
     const riderMultiplier = data.riderType === 'VAN' ? 1.8 : data.riderType === 'CAR' ? 1.4 : 1.0;
     const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
