@@ -118,30 +118,8 @@ async function main() {
   console.log(`  ✓ Rider 2: ${rider2.email}`);
 
   // ─── PROMO BANNERS ──────────────────────────────────
-  await prisma.promoBanner.createMany({
-    data: [
-      {
-        title: '50% Off First Delivery!',
-        subtitle: 'Use code FIRST50 on your first order',
-        isActive: true,
-        sortOrder: 1,
-      },
-      {
-        title: 'Refer & Earn ₦200',
-        subtitle: 'Share your code and earn on every signup',
-        isActive: true,
-        sortOrder: 2,
-      },
-      {
-        title: 'Express Delivery Available',
-        subtitle: 'Get your packages delivered in under 30 minutes',
-        isActive: true,
-        sortOrder: 3,
-      },
-    ],
-    skipDuplicates: true,
-  });
-  console.log('  ✓ Promo banners created');
+  // No promo banners are seeded: the API serves truthful built-in promos when the table is empty.
+  console.log('  ✓ Promo banners: none seeded');
 
   // ─── COUPONS ────────────────────────────────────────
   await prisma.coupon.createMany({
@@ -206,7 +184,7 @@ async function main() {
         userId: customer.id,
         type: 'PROMO',
         title: 'Welcome to Tunnel Express!',
-        body: 'Use code FIRST50 for 50% off your first delivery.',
+        body: 'Create your first delivery from the home screen.',
       },
       {
         userId: customer.id,

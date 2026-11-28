@@ -196,7 +196,10 @@ enum PayoutAccountStatus {
 model RiderEarning {
   id             String        @id @default(uuid())
   riderProfileId String
-  deliveryId     String        @unique
+  // Null for earnings that do not come from a delivery (e.g. a referral bonus).
+  deliveryId     String?       @unique
+  // What a non-delivery earning is for, e.g. "Referral bonus".
+  label          String?
   amount         Float
   distanceKm     Float         @default(0)
   status         EarningStatus @default(PENDING)
@@ -205,7 +208,7 @@ model RiderEarning {
   paidAt         DateTime?
 
   rider    RiderProfile @relation(fields: [riderProfileId], references: [id], onDelete: Cascade)
-  delivery Delivery     @relation(fields: [deliveryId], references: [id])
+  delivery Delivery?    @relation(fields: [deliveryId], references: [id])
   payout   Payout?      @relation(fields: [payoutId], references: [id])
 
   @@index([riderProfileId, status])

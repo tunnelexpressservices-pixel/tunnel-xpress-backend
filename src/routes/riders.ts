@@ -215,8 +215,9 @@ router.post(
         create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0 },
         update: {},
       });
-      // Reward the customer's referrer if this was their first completed delivery.
-      await maybeRewardReferral(delivery.customerId);
+      // First completed delivery for a referred customer or rider: both sides of that referral are rewarded.
+      await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
+      await maybeRewardReferral(req.user!.userId, 'RIDER');
     }
 
     emitDeliveryStatus(delivery.id, expected);
@@ -302,7 +303,8 @@ router.post(
       create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0 },
       update: {},
     });
-    await maybeRewardReferral(delivery.customerId);
+    await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
+    await maybeRewardReferral(req.user!.userId, 'RIDER');
 
     emitDeliveryStatus(delivery.id, 'DELIVERED');
     emitNotification(delivery.customerId, { type: 'ORDER', title: 'Delivered', body: 'Your package has been delivered successfully.' });
@@ -509,11 +511,12 @@ router.get(
     const totalPending = earnings.reduce((s, e) => s + e.amount, 0);
     const breakdown = earnings.map((e) => ({
       id: e.id,
-      deliveryId: e.deliveryId,
-      orderTag: e.delivery.orderTag,
-      packageName: e.delivery.packageName,
-      pickupAddress: e.delivery.pickupAddress,
-      dropoffAddress: e.delivery.dropoffAddress,
+      deliveryId: e.deliveryId ?? '',
+      orderTag: e.delivery?.orderTag ?? 'BONUS',
+      packageName: e.delivery?.packageName ?? e.label ?? 'Bonus',
+      pickupAddress: e.delivery?.pickupAddress ?? null,
+      dropoffAddress: e.delivery?.dropoffAddress ?? null,
+      label: e.label,
       distanceKm: e.distanceKm,
       amount: e.amount,
       date: e.createdAt,
@@ -534,7 +537,7 @@ router.get(
   })
 );
 
-// ─── REQUEST A PAYOUT (settle pending earnings) ─────────
+// ─── REQUEST A PAYOUT (disabled: payouts are weekly, sent by operations) ─────────
 router.post(
   '/payouts/request',
   asyncHandler(async (req: Request, res: Response) => {
@@ -546,33 +549,10 @@ router.post(
       throw new AppError('Add a verified payout account before requesting a payout', 400);
     }
 
-    const pending = await prisma.riderEarning.findMany({
-      where: { riderProfileId: profile.id, status: 'PENDING' },
-      select: { id: true, amount: true },
-    });
-    if (pending.length === 0) throw new AppError('You have no pending earnings to pay out', 400);
-
-    const amount = pending.reduce((s, e) => s + e.amount, 0);
-    const reference = `PO-${Date.now().toString(36).toUpperCase()}`;
-    const periodMonth = new Date().toISOString().slice(0, 7);
-
-    // In production this would create a Paystack Transfer (status PROCESSING) and
-    // settle on the transfer.success webhook. Here we mark it paid immediately.
-    const payout = await prisma.payout.create({
-      data: { riderProfileId: profile.id, reference, amount, status: 'PAID', payoutAccountId: account.id, periodMonth, paidAt: new Date() },
-    });
-    await prisma.riderEarning.updateMany({
-      where: { riderProfileId: profile.id, status: 'PENDING' },
-      data: { status: 'PAID', payoutId: payout.id, paidAt: new Date() },
-    });
-
-    emitNotification(req.user!.userId, {
-      type: 'PAYMENT',
-      title: 'Payout sent',
-      body: `₦${amount.toLocaleString()} has been paid to your ${account.bankName} account (${account.last4}).`,
-    });
-
-    res.json({ success: true, data: { reference, amount, status: payout.status } });
+    // Payouts are recorded only when money has actually been sent (weekly, by
+    // operations). This endpoint used to mark everything as paid on request
+    // without any transfer; the app never calls it, so it now just says so.
+    throw new AppError('Payouts are sent to your bank account every week. You do not need to request one.', 400);
   })
 );
 

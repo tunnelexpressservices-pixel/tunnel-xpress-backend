@@ -8,13 +8,22 @@ import { AppError } from '../lib/errors';
 
 const router = Router();
 
-// Curated rider promos shown when no active rider banners are configured yet.
+// Promos shown when the team has not configured any. Every line here must be
+// true of the app today: no discounts, bonuses or time promises.
+const promo = (p: Record<string, unknown>) => ({ body: null, imageUrl: null, illustration: null, theme: null, isActive: true, validFrom: null, expiresAt: null, ...p });
+
 const DEFAULT_RIDER_PROMOS = [
-  { id: 'default-start', slug: 'start-delivering', title: 'Start delivering', subtitle: 'Go online and accept your first request today.', body: 'Toggle Go Online and nearby paid orders will appear for you to accept.', theme: 'violet', audience: 'RIDER', imageUrl: null, illustration: null, ctaLabel: 'See requests', ctaDeepLink: '/rider/orders', linkUrl: '/rider/orders', priority: 100, sortOrder: 0 },
-  { id: 'default-refer', slug: 'refer-earn', title: 'Refer & Earn ₦1,000', subtitle: 'Invite a friend — you both earn when they complete their first delivery.', body: 'Share your code. When your friend finishes their first delivery, you both get ₦1,000.', theme: 'lime', audience: 'RIDER', imageUrl: null, illustration: null, ctaLabel: 'Invite friends', ctaDeepLink: '/rider/referrals', linkUrl: '/rider/referrals', priority: 90, sortOrder: 1 },
-  { id: 'default-bonus', slug: 'ride-earn-bonus', title: 'Ride & Earn Bonus', subtitle: 'Complete 10 deliveries. Earn a ₦5,000 bonus.', body: 'Hit 10 completed deliveries this week to unlock a ₦5,000 bonus on top of your earnings.', theme: 'deepViolet', audience: 'RIDER', imageUrl: null, illustration: null, ctaLabel: 'Start delivering', ctaDeepLink: '/rider/orders', linkUrl: '/rider/orders', priority: 80, sortOrder: 2 },
-  { id: 'default-payout', slug: 'fast-payouts', title: 'Fast payouts', subtitle: 'Cash out your earnings to your bank anytime.', body: 'Add a verified bank account and request a payout whenever you like.', theme: 'teal', audience: 'RIDER', imageUrl: null, illustration: null, ctaLabel: 'View earnings', ctaDeepLink: '/rider/earnings', linkUrl: '/rider/earnings', priority: 70, sortOrder: 3 },
-  { id: 'default-performance', slug: 'boost-rating', title: 'Boost your rating', subtitle: 'Keep acceptance high and cancellations low.', body: 'A strong acceptance rate and low cancellations get you more requests.', theme: 'magenta', audience: 'RIDER', imageUrl: null, illustration: null, ctaLabel: 'View account', ctaDeepLink: '/rider/account', linkUrl: '/rider/account', priority: 60, sortOrder: 4 },
+  promo({ id: 'default-start', slug: 'start-delivering', title: 'Start delivering', subtitle: 'Go online and accept your first request today.', body: 'Switch yourself to Available on the home screen and nearby paid orders will appear for you to accept.', theme: 'violet', audience: 'RIDER', ctaLabel: 'See requests', ctaDeepLink: '/rider/orders', linkUrl: '/rider/orders', priority: 100, sortOrder: 0 }),
+  promo({ id: 'default-refer', slug: 'refer-earn', title: 'Refer & Earn ₦1,000', subtitle: 'Invite a friend — you both earn when they complete their first delivery.', body: 'Share your code. When your friend finishes their first delivery, you both get ₦1,000.', theme: 'lime', audience: 'RIDER', ctaLabel: 'Invite friends', ctaDeepLink: '/rider/referrals', linkUrl: '/rider/referrals', priority: 90, sortOrder: 1 }),
+  promo({ id: 'default-payout', slug: 'weekly-payouts', title: 'Weekly payouts', subtitle: 'Your earnings are paid to your bank account every week.', body: 'Add a verified bank account so we can pay you.', theme: 'teal', audience: 'RIDER', ctaLabel: 'View earnings', ctaDeepLink: '/rider/earnings', linkUrl: '/rider/earnings', priority: 70, sortOrder: 2 }),
+  promo({ id: 'default-performance', slug: 'boost-rating', title: 'Boost your rating', subtitle: 'Keep acceptance high and cancellations low.', body: 'A strong acceptance rate and low cancellations get you more requests.', theme: 'magenta', audience: 'RIDER', ctaLabel: 'View account', ctaDeepLink: '/rider/account', linkUrl: '/rider/account', priority: 60, sortOrder: 3 }),
+];
+
+// Customers. Also what app versions up to 1.1.3 receive (they ask without an
+// audience): with an empty list those versions show built-in placeholder offers.
+const DEFAULT_CUSTOMER_PROMOS = [
+  promo({ id: 'default-send', slug: 'send-a-package', title: 'Send a package across Lagos', subtitle: 'Book a rider and follow the delivery live on the map.', audience: 'CUSTOMER', ctaLabel: 'Order now', ctaDeepLink: '/delivery/pickup', linkUrl: '/delivery/pickup', priority: 100, sortOrder: 0 }),
+  promo({ id: 'default-customer-refer', slug: 'refer-earn', title: 'Refer & Earn ₦1,000', subtitle: 'Invite a friend — you both get ₦1,000 delivery credit after their first delivery.', audience: 'CUSTOMER', ctaLabel: 'Invite friends', ctaDeepLink: '/referrals', linkUrl: '/referrals', priority: 90, sortOrder: 1 }),
 ];
 
 /** Active promos for an audience, highest-priority / newest first. */
@@ -34,15 +43,15 @@ async function activePromos(audience: string) {
 }
 
 // ─── GET ACTIVE PROMO BANNERS (public) ──────────────────
-// ?audience=RIDER|CUSTOMER|ALL (default ALL). Falls back to curated rider
-// promos when none are configured yet.
+// ?audience=RIDER|CUSTOMER|ALL (default ALL). Falls back to the built-in
+// promos above when none are configured.
 router.get(
   '/banners',
   asyncHandler(async (req: Request, res: Response) => {
     const audience = String(req.query.audience || 'ALL').toUpperCase();
     const banners = await activePromos(audience);
-    if (banners.length === 0 && audience === 'RIDER') {
-      return res.json({ success: true, data: DEFAULT_RIDER_PROMOS });
+    if (banners.length === 0) {
+      return res.json({ success: true, data: audience === 'RIDER' ? DEFAULT_RIDER_PROMOS : DEFAULT_CUSTOMER_PROMOS });
     }
     res.json({ success: true, data: banners });
   })
