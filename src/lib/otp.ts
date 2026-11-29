@@ -25,19 +25,27 @@ export async function createOTP(identifier: string): Promise<string> {
   return code;
 }
 
+/** A code stops working after this many wrong guesses (stops brute force). */
+const MAX_OTP_ATTEMPTS = 5;
+
 /** Verify an OTP code */
 export async function verifyOTP(identifier: string, code: string): Promise<boolean> {
-  const otp = await prisma.oTP.findFirst({
-    where: {
-      identifier,
-      code,
-      isUsed: false,
-      expiresAt: { gt: new Date() },
-    },
+  // Only the newest live code for this phone/email counts.
+  const live = await prisma.oTP.findFirst({
+    where: { identifier, isUsed: false, expiresAt: { gt: new Date() } },
     orderBy: { createdAt: 'desc' },
   });
+  if (!live) return false;
 
-  if (!otp) return false;
+  if (live.code !== code) {
+    const attempts = live.attempts + 1;
+    await prisma.oTP.update({
+      where: { id: live.id },
+      data: { attempts, ...(attempts >= MAX_OTP_ATTEMPTS ? { isUsed: true } : {}) },
+    });
+    return false;
+  }
+  const otp = live;
 
   await prisma.oTP.update({
     where: { id: otp.id },

@@ -593,6 +593,8 @@ model OTP {
   code      String
   expiresAt DateTime
   isUsed    Boolean  @default(false)
+  // Wrong guesses against this code; it stops working after MAX_OTP_ATTEMPTS.
+  attempts  Int      @default(0)
 
   createdAt DateTime @default(now())
 

@@ -21,7 +21,9 @@ export const registerPhoneSchema = z.object({
 });
 
 export const registerGoogleSchema = z.object({
-  email: z.string().email('Invalid email address'),
+  // The email is taken from the verified Google token, never from the client.
+  idToken: z.string().min(20, 'Google sign-in failed'),
+  email: z.string().email().optional(),
   firstName: z.string().optional(),
   lastName: z.string().optional(),
   avatarUrl: z.string().url().optional(),

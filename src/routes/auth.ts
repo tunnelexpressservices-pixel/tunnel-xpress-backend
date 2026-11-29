@@ -26,15 +26,47 @@ import {
 
 const router = Router();
 
+/** Google OAuth client IDs (web, Android, iOS) allowed to sign users in. */
+const GOOGLE_CLIENT_IDS = (process.env.GOOGLE_CLIENT_IDS || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+/** Verify a Google ID token with Google and return the account it proves. */
+async function verifyGoogleIdToken(idToken: string): Promise<{ email: string; givenName?: string; familyName?: string; picture?: string }> {
+  if (!GOOGLE_CLIENT_IDS.length) throw new AppError('Google sign-in is not available yet', 503);
+  if (!idToken) throw new AppError('Google sign-in failed: missing token', 401);
+  let info: any = null;
+  try {
+    const r = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`);
+    info = r.ok ? await r.json() : null;
+  } catch {
+    info = null;
+  }
+  const issuerOk = info && (info.iss === 'accounts.google.com' || info.iss === 'https://accounts.google.com');
+  const notExpired = info && Number(info.exp) * 1000 > Date.now();
+  if (!info || !issuerOk || !notExpired || !GOOGLE_CLIENT_IDS.includes(info.aud) || String(info.email_verified) !== 'true' || !info.email) {
+    throw new AppError('Google sign-in failed', 401);
+  }
+  return { email: String(info.email).toLowerCase(), givenName: info.given_name, familyName: info.family_name, picture: info.picture };
+}
+
 // ─── REGISTER OR LOGIN WITH GOOGLE ─────────────────────
 
 router.post(
   '/register/google',
   validate(registerGoogleSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    const { email, firstName, lastName, avatarUrl } = req.body;
+    // SECURITY: this endpoint used to sign in whoever's email was posted, with
+    // no proof of owning it (any account, including admins, could be taken
+    // over). Now the email comes only from a Google ID token that Google
+    // confirms was issued for one of our OAuth client IDs.
+    const google = await verifyGoogleIdToken(String(req.body?.idToken || ''));
+    const email = google.email;
+    const firstName = req.body?.firstName ?? google.givenName;
+    const lastName = req.body?.lastName ?? google.familyName;
+    const avatarUrl = req.body?.avatarUrl ?? google.picture;
 
     const existing = await prisma.user.findUnique({ where: { email } });
+    // Never let a Google sign-in open a staff account.
+    if (existing && existing.role === 'ADMIN') throw new AppError('Sign in with your email and password', 403);
 
     let user;
     if (existing) {
@@ -170,7 +202,18 @@ router.post(
     const { phone, firstName, lastName, referralCode, role } = req.body;
 
     const existing = await prisma.user.findUnique({ where: { phone } });
-    if (existing) throw new AppError('Phone number already registered', 409);
+    if (existing && existing.isPhoneVerified) throw new AppError('Phone number already registered. Sign in instead.', 409);
+    if (existing) {
+      // Signed up before but never entered the code (wrong code, closed the
+      // app...). Send a fresh code instead of locking the number out.
+      const code = await createOTP(phone);
+      await sendOtpSms(phone, code);
+      return res.status(200).json({
+        success: true,
+        message: 'OTP sent to your phone.',
+        data: { phone, otpSent: true, ...(smsProviderConfigured() ? {} : { devCode: code }) },
+      });
+    }
 
     const refCode = generateReferralCode(firstName);
 
