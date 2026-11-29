@@ -535,8 +535,10 @@ router.get(
 
     const totalRevenue = agg._sum.totalFee || 0;
     const platformFees = Math.round(totalRevenue * (1 - COMMISSION_RATE));
+    const riderShare = Math.round(totalRevenue * COMMISSION_RATE);
     const revRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: d.totalFee || 0 }));
     const feeRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: (d.totalFee || 0) * (1 - COMMISSION_RATE) }));
+    const riderRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: (d.totalFee || 0) * COMMISSION_RATE }));
 
     res.json({
       success: true,
@@ -544,6 +546,8 @@ router.get(
         stats: {
           totalRevenue: bucketize(revRows, totalRevenue),
           platformFees: bucketize(feeRows, platformFees),
+          riderShare: bucketize(riderRows, riderShare),
+          // kept for older admin builds
           netRevenue: bucketize(feeRows, platformFees),
           pendingPayouts: pendingEarnings._sum.amount || 0,
         },
@@ -555,6 +559,7 @@ router.get(
           rider: fullName(d.rider?.user),
           orderTotal: d.totalFee,
           platformFee: Math.round((d.totalFee || 0) * (1 - COMMISSION_RATE)),
+          riderShare: Math.round((d.totalFee || 0) * COMMISSION_RATE),
           netRevenue: Math.round((d.totalFee || 0) * (1 - COMMISSION_RATE)),
           date: d.deliveredAt ?? d.createdAt,
         })),
@@ -587,6 +592,42 @@ router.get(
       }),
     ]);
 
+    // Unpaid earnings per rider (delivery commissions and referral bonuses).
+    const owedGroups = await prisma.riderEarning.groupBy({
+      by: ['riderProfileId'],
+      where: { status: 'PENDING' },
+      _sum: { amount: true },
+      _count: { _all: true },
+      _min: { createdAt: true },
+    });
+    const owedRiders = owedGroups.length
+      ? await prisma.riderProfile.findMany({
+          where: { id: { in: owedGroups.map((g) => g.riderProfileId) } },
+          include: {
+            user: { select: { firstName: true, lastName: true, phone: true } },
+            payoutAccount: { select: { bankName: true, accountNumber: true, accountName: true, status: true } },
+          },
+        })
+      : [];
+    const owed = owedGroups
+      .map((g) => {
+        const r = owedRiders.find((x) => x.id === g.riderProfileId);
+        return {
+          riderId: g.riderProfileId,
+          rider: fullName(r?.user),
+          phone: r?.user.phone ?? null,
+          amount: Math.round(g._sum.amount || 0),
+          items: g._count._all,
+          since: g._min.createdAt,
+          bank: r?.payoutAccount?.bankName ?? null,
+          account: r?.payoutAccount?.accountNumber ?? null,
+          accountName: r?.payoutAccount?.accountName ?? null,
+          accountVerified: r?.payoutAccount?.status === 'VERIFIED',
+        };
+      })
+      .filter((o) => o.amount > 0)
+      .sort((a, b) => b.amount - a.amount);
+
     const rows = (f: (s: string) => boolean) => recent.filter((p) => f(p.status)).map((p) => ({ at: p.createdAt }));
     res.json({
       success: true,
@@ -597,8 +638,11 @@ router.get(
           pending: bucketize(rows((s) => s === 'PENDING' || s === 'PROCESSING'), pending),
           failed: bucketize(rows((s) => s === 'FAILED'), failed),
         },
+        owed,
+        owedTotal: owed.reduce((sum, o) => sum + o.amount, 0),
         payouts: list.map((p) => ({
           id: p.id,
+          reference: p.reference,
           rider: fullName(p.rider.user),
           amount: p.amount,
           bank: p.rider.payoutAccount?.bankName ?? '—',
@@ -608,6 +652,73 @@ router.get(
         })),
       },
     });
+  })
+);
+
+// Record a payout that operations has ALREADY sent from the company bank
+// account. Settles every unpaid earning for that rider in one step. The amount
+// is computed here (never typed by the admin) so it always matches the ledger.
+router.post(
+  '/payouts/record',
+  asyncHandler(async (req: Request, res: Response) => {
+    const riderId = String(req.body?.riderId || '');
+    const reference = String(req.body?.reference || '').trim().slice(0, 80);
+    const expected = Number(req.body?.amount);
+    if (!riderId) throw new AppError('riderId is required', 400);
+    if (reference.length < 4) throw new AppError('Enter the bank transfer reference (at least 4 characters)', 400);
+
+    const rider = await prisma.riderProfile.findUnique({
+      where: { id: riderId },
+      include: { payoutAccount: true, user: { select: { id: true } } },
+    });
+    if (!rider) throw new AppError('Rider not found', 404);
+    if (!rider.payoutAccount) throw new AppError('This rider has not added a bank account yet', 400);
+
+    const payout = await prisma.$transaction(async (tx) => {
+      const pending = await tx.riderEarning.findMany({
+        where: { riderProfileId: riderId, status: 'PENDING' },
+        select: { id: true, amount: true },
+      });
+      const amount = Math.round(pending.reduce((sum, e) => sum + e.amount, 0));
+      if (!pending.length || amount <= 0) throw new AppError('This rider has nothing owed', 400);
+      // The admin confirmed a specific amount; refuse if new earnings arrived meanwhile.
+      if (Number.isFinite(expected) && expected !== amount) {
+        throw new AppError(`The amount owed changed to ${amount.toLocaleString()} while you were recording. Check it and try again.`, 409);
+      }
+      const created = await tx.payout.create({
+        data: {
+          riderProfileId: riderId,
+          reference: `${reference} (${Date.now().toString(36).toUpperCase()})`,
+          amount,
+          status: 'PAID',
+          payoutAccountId: rider.payoutAccount!.id,
+          periodMonth: new Date().toISOString().slice(0, 7),
+          paidAt: new Date(),
+        },
+      });
+      const settled = await tx.riderEarning.updateMany({
+        where: { id: { in: pending.map((e) => e.id) }, status: 'PENDING' },
+        data: { status: 'PAID', payoutId: created.id, paidAt: new Date() },
+      });
+      if (settled.count !== pending.length) throw new AppError('Some earnings changed while recording. Try again.', 409);
+      return created;
+    });
+
+    emitNotification(rider.user.id, {
+      type: 'PAYMENT',
+      title: 'Payout sent',
+      body: `\u20A6${payout.amount.toLocaleString()} has been paid to your ${rider.payoutAccount.bankName} account (${rider.payoutAccount.last4}).`,
+    });
+    res.json({ success: true, data: { id: payout.id, amount: payout.amount } });
+  })
+);
+
+// ─── PROMOS (all, including switched-off ones) ──────────
+router.get(
+  '/promos',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const promos = await prisma.promoBanner.findMany({ orderBy: [{ isActive: 'desc' }, { priority: 'desc' }, { createdAt: 'desc' }] });
+    res.json({ success: true, data: promos });
   })
 );
 
