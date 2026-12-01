@@ -134,6 +134,7 @@ router.post(
       type: 'RIDER',
       title: 'Rider Assigned',
       body: 'A rider has accepted your order and is on the way to pick it up.',
+      data: { deliveryId: delivery.id },
     });
     notifyAdmins({
       type: 'RIDER',
@@ -226,7 +227,7 @@ router.post(
       IN_TRANSIT: { title: 'In Transit', body: 'Your package is now in transit.' },
       DELIVERED: { title: 'Delivered', body: 'Your package has been delivered successfully.' },
     };
-    if (notif[expected]) emitNotification(delivery.customerId, { type: 'ORDER', ...notif[expected] });
+    if (notif[expected]) emitNotification(delivery.customerId, { type: 'ORDER', ...notif[expected], data: { deliveryId: delivery.id } });
 
     res.json({ success: true, data: updated });
   })
@@ -278,7 +279,7 @@ router.post(
         select: ORDER_SELECT,
       });
       emitDeliveryStatus(delivery.id, 'PICKED_UP');
-      emitNotification(delivery.customerId, { type: 'ORDER', title: 'Package Picked Up', body: 'Your package has been picked up and is on its way.' });
+      emitNotification(delivery.customerId, { type: 'ORDER', title: 'Package Picked Up', body: 'Your package has been picked up and is on its way.', data: { deliveryId: delivery.id } });
       return res.json({ success: true, data: updated });
     }
 
@@ -307,7 +308,7 @@ router.post(
     await maybeRewardReferral(req.user!.userId, 'RIDER');
 
     emitDeliveryStatus(delivery.id, 'DELIVERED');
-    emitNotification(delivery.customerId, { type: 'ORDER', title: 'Delivered', body: 'Your package has been delivered successfully.' });
+    emitNotification(delivery.customerId, { type: 'ORDER', title: 'Delivered', body: 'Your package has been delivered successfully.', data: { deliveryId: delivery.id } });
 
     res.json({ success: true, data: updated });
   })

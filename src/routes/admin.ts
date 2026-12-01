@@ -231,6 +231,7 @@ router.post(
       type: 'RIDER',
       title: 'Rider Assigned',
       body: `${fullName(rider.user)} has been assigned to your order and is on the way.`,
+      data: { deliveryId: delivery.id },
     });
     emitNotification(rider.userId, {
       type: 'ORDER',
@@ -499,12 +500,14 @@ router.patch(
       type: 'ORDER',
       title: 'Order canceled',
       body: `Your order ${delivery.orderTag} was canceled by support.${refundNote ? ' ' + refundNote : ''} Contact us if you weren't expecting this.`,
+      data: { deliveryId: delivery.id },
     });
     if (delivery.rider?.userId) {
       emitNotification(delivery.rider.userId, {
         type: 'ORDER',
         title: 'Order canceled',
         body: `Order ${delivery.orderTag} has been canceled by support.`,
+        data: { deliveryId: delivery.id },
       });
     }
     res.json({ success: true, data: { id: delivery.id, status: 'CANCELLED', refund } });
@@ -887,6 +890,7 @@ router.patch(
       type: 'SYSTEM',
       title: 'Support ticket resolved',
       body: `Your ticket "${chat.subject}" has been resolved.`,
+      data: { chatId: chat.id },
     });
     res.json({ success: true, data: { id: updated.id, status: updated.status } });
   })

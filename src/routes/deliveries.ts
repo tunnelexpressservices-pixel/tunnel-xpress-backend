@@ -274,6 +274,7 @@ router.post(
         type: 'PAYMENT',
         title: 'Order cancelled',
         body: `Order ${delivery.orderTag} was cancelled. ${refundNote}`,
+        data: { deliveryId: delivery.id },
       });
     }
 
