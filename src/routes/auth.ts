@@ -129,67 +129,109 @@ router.post(
   '/register/email',
   validate(registerEmailSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    const { email: rawEmail, password, firstName, lastName, referralCode, role } = req.body;
+    const { email: rawEmail, password, firstName, lastName, referralCode, role, phone: rawPhone } = req.body;
     const email = rawEmail.trim().toLowerCase();
 
+    const reply = (user: any, status: number, message: string) =>
+      res.status(status).json({
+        success: true,
+        message,
+        data: {
+          user: {
+            id: user.id,
+            email: user.email,
+            phone: user.phone,
+            firstName: user.firstName,
+            lastName: user.lastName,
+            role: user.role,
+            isEmailVerified: user.isEmailVerified,
+            referralCode: user.referralCode,
+          },
+          ...generateTokenPair({ userId: user.id, role: user.role }),
+        },
+      });
+
+    // Send the verification code. Never fails the sign-up: the account is
+    // saved either way and the app has a Resend button.
+    const sendCode = async () => {
+      try {
+        await sendOtpEmail(email, await createOTP(email));
+      } catch (err) {
+        console.error('[register/email] verification code step failed for', email, err);
+      }
+    };
+
     const existing = await prisma.user.findUnique({ where: { email } });
-    if (existing) throw new AppError('Email already registered', 409);
+    if (existing) {
+      // A sign-up cut off half way (lost connection, server error) leaves an
+      // unverified account. The same person retrying with the same password
+      // simply carries on instead of being told the email is taken.
+      const samePerson =
+        !existing.isEmailVerified && existing.passwordHash && (await bcrypt.compare(password, existing.passwordHash));
+      if (!samePerson) throw new AppError('This email already has an account. Sign in instead.', 409);
+      if (!existing.isActive) throw new AppError('Account is deactivated', 403);
+      await sendCode();
+      return reply(existing, 200, 'Account created. Please verify your email.');
+    }
+
+    // The phone number from the form, as +234XXXXXXXXXX. Saved only if no
+    // other account uses it.
+    let phone: string | undefined;
+    const digits = String(rawPhone || '').replace(/\D/g, '').replace(/^234/, '').replace(/^0/, '');
+    if (digits.length === 10) {
+      const taken = await prisma.user.findUnique({ where: { phone: `+234${digits}` }, select: { id: true } });
+      if (!taken) phone = `+234${digits}`;
+    }
 
     const passwordHash = await bcrypt.hash(password, 12);
-    const refCode = generateReferralCode(firstName);
 
-    // Check referral
     let referrerId: string | undefined;
     if (referralCode) {
-      const referrer = await prisma.user.findUnique({ where: { referralCode } });
+      const referrer = await prisma.user.findUnique({ where: { referralCode: String(referralCode).trim().toUpperCase() } });
       if (referrer) referrerId = referrer.id;
     }
 
-    const user = await prisma.user.create({
-      data: {
-        email,
-        passwordHash,
-        firstName,
-        lastName,
-        authProvider: 'EMAIL',
-        ...(role === 'RIDER' && { role: 'RIDER' as const, riderProfile: { create: { isApproved: false, availability: 'OFFLINE' as const } } }),
-        referralCode: refCode,
-        referredBy: referrerId,
-        settings: { create: {} },
-        wallet: { create: {} },
-      },
-    });
-
-    // Create referral record
-    if (referrerId) {
-      await prisma.referral.create({
-        data: { referrerId, referredId: user.id, bonusAmount: 200 },
-      });
+    // Account + referral record in one transaction: either both are saved or
+    // neither, so a failure never leaves a half-made account behind. A clash on
+    // the generated referral code just picks a new one.
+    let user: any;
+    for (let attempt = 0; attempt < 3 && !user; attempt++) {
+      try {
+        user = await prisma.$transaction(async (tx) => {
+          const created = await tx.user.create({
+            data: {
+              email,
+              phone,
+              passwordHash,
+              firstName,
+              lastName,
+              authProvider: 'EMAIL',
+              ...(role === 'RIDER' && { role: 'RIDER' as const, riderProfile: { create: { isApproved: false, availability: 'OFFLINE' as const } } }),
+              referralCode: generateReferralCode(firstName),
+              referredBy: referrerId,
+              settings: { create: {} },
+              wallet: { create: {} },
+            },
+          });
+          if (referrerId) {
+            await tx.referral.create({ data: { referrerId, referredId: created.id, bonusAmount: 200 } });
+          }
+          return created;
+        });
+      } catch (err: any) {
+        const target = String(err?.meta?.target ?? '');
+        if (err?.code === 'P2002' && target.includes('referral')) continue;
+        if (err?.code === 'P2002' && target.includes('email')) {
+          throw new AppError('This email already has an account. Sign in instead.', 409);
+        }
+        console.error('[register/email] creating the account failed for', email, err);
+        throw err;
+      }
     }
+    if (!user) throw new AppError('Could not create your account. Please try again.', 500);
 
-    // Send verification OTP
-    const otpCode = await createOTP(email);
-    // Non-fatal: the account exists either way, and the app offers Resend.
-    await sendOtpEmail(email, otpCode);
-
-    const tokens = generateTokenPair({ userId: user.id, role: user.role });
-
-    res.status(201).json({
-      success: true,
-      message: 'Account created. Please verify your email.',
-      data: {
-        user: {
-          id: user.id,
-          email: user.email,
-          firstName: user.firstName,
-          lastName: user.lastName,
-          role: user.role,
-          isEmailVerified: user.isEmailVerified,
-          referralCode: user.referralCode,
-        },
-        ...tokens,
-      },
-    });
+    await sendCode();
+    return reply(user, 201, 'Account created. Please verify your email.');
   })
 );
 
