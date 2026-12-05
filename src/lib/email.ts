@@ -3,6 +3,12 @@ import { config } from '../config';
 
 let transporter: Transporter | null = null;
 
+/** The provider's last refusal (status + its error text), for /api/health/email. */
+export let lastEmailFailure: { at: string; provider: string; status?: number; detail: string } | null = null;
+const noteFailure = (provider: string, detail: string, status?: number) => {
+  lastEmailFailure = { at: new Date().toISOString(), provider, status, detail: detail.slice(0, 500) };
+};
+
 function getTransporter(): Transporter | null {
   if (transporter) return transporter;
   if (!config.smtp.host || !config.smtp.user || !config.smtp.pass) {
@@ -25,7 +31,11 @@ export async function sendEmail(opts: {
 }): Promise<{ sent: boolean; reason?: string }> {
   // ZeptoMail sends over HTTPS, so it works on hosts that block outbound SMTP
   // ports (e.g. Render's free plan). Preferred whenever its token is set.
-  if (process.env.ZEPTOMAIL_TOKEN) return sendViaZeptoMail(opts);
+  if (process.env.ZEPTOMAIL_TOKEN) {
+    const z = await sendViaZeptoMail(opts);
+    if (z.sent || !getTransporter()) return z;
+    console.warn('[email] ZeptoMail failed (%s); trying SMTP', z.reason);
+  }
 
   const t = getTransporter();
   if (!t) {
@@ -43,6 +53,7 @@ export async function sendEmail(opts: {
     return { sent: true };
   } catch (err: any) {
     console.error('[email/smtp] send failed:', err?.message || err);
+    noteFailure('smtp', String(err?.message || err));
     return { sent: false, reason: err?.message || 'smtp_failed' };
   }
 }
@@ -78,11 +89,13 @@ async function sendViaZeptoMail(opts: { to: string; subject: string; text: strin
     if (!res.ok) {
       const body = await res.text();
       console.error('[email/zeptomail] send failed:', res.status, body);
+      noteFailure('zeptomail', body, res.status);
       return { sent: false, reason: `zeptomail_${res.status}` };
     }
     return { sent: true };
   } catch (err: any) {
     console.error('[email/zeptomail] send failed:', err?.message || err);
+    noteFailure('zeptomail', String(err?.message || err));
     return { sent: false, reason: err?.message || 'zeptomail_failed' };
   }
 }

@@ -22,7 +22,7 @@ import riderRoutes from './routes/riders';
 import ratingRoutes from './routes/ratings';
 import bankRoutes from './routes/banks';
 import geocodeRoutes from './routes/geocode';
-import { verifyEmailTransport } from './lib/email';
+import { verifyEmailTransport, sendEmail, lastEmailFailure } from './lib/email';
 
 const app = express();
 
@@ -74,9 +74,23 @@ app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // ─── HEALTH CHECK ───────────────────────────────────────
 
-app.get('/api/health/email', async (_req, res) => {
+// ?send=1 sends one real test email to our own sender address (at most once a
+// minute) and returns the provider's answer: the token check alone can pass
+// while real sends are refused (no credits, sender not verified...).
+let lastTestSend = 0;
+app.get('/api/health/email', async (req, res) => {
   const r = await verifyEmailTransport();
-  res.status(r.ok ? 200 : 503).json({ success: r.ok, ...r });
+  let testSend: unknown;
+  if (req.query.send === '1') {
+    if (Date.now() - lastTestSend < 60_000) testSend = { skipped: 'one test per minute' };
+    else {
+      lastTestSend = Date.now();
+      const m = /<([^>]+)>/.exec(process.env.ZEPTOMAIL_FROM || config.smtp.from || '');
+      const to = m ? m[1] : (process.env.ZEPTOMAIL_FROM || config.smtp.from || '').trim();
+      testSend = to ? await sendEmail({ to, subject: 'Tunnel Express email check', text: 'Email sending works.' }) : { skipped: 'no sender address' };
+    }
+  }
+  res.status(r.ok ? 200 : 503).json({ success: r.ok, ...r, lastFailure: lastEmailFailure, testSend });
 });
 
 app.get('/api/health', (_req, res) => {
