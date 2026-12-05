@@ -208,7 +208,8 @@ export function buildReport(input: ReportInput): Report {
     if (kindsIn(selfieText).length || lettersAndDigits(selfieText) >= 80) {
       add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(selfieText, 80))}.`, retake);
     } else if (faces === 0) {
-      add('Selfie', 'selfie', 'fail', 'No face found in the selfie', 'The photo does not show a face, or the face is covered.', retake);
+      // A warning, not a failure: a dark or badly angled selfie can hide a face from the phone's detector.
+      add('Selfie', 'selfie', 'warn', 'No face found in the selfie', "The rider's phone found no face in it. It may not show a face, or the face is covered or too dark.", retake);
     } else if (faces !== null && faces > 1) {
       add('Selfie', 'selfie', 'warn', 'Selfie shows more than one face', `${faces} faces were found. It is not clear which is the rider.`, 'Your selfie must show only you. Please take it again.');
     } else if (faces === 1) {
