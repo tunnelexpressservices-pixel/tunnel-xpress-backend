@@ -91,8 +91,13 @@ function explain(err: unknown): string {
   if (m.includes('api key not valid') || m.includes('api_key_invalid')) return 'Google rejected the key. Check GOOGLE_VISION_API_KEY on the server.';
   if (m.includes('blocked') || m.includes('referer') || m.includes('ip address')) return 'This Google key is restricted and is not allowed to use Cloud Vision. Allow "Cloud Vision API" on the key.';
   if (err.status === 429 || m.includes('quota') || m.includes('exhausted')) return "Google Vision's limit was reached. Check again later.";
+  // Google's catch-all refusal: it does not say which setting is wrong.
+  if (err.status === 403) return 'Google refused this key for Cloud Vision. In the Google Cloud project the key was created in: enable "Cloud Vision API", switch billing on, and make sure the key\'s API restrictions allow Cloud Vision API.';
   return `Google Vision refused the request (error ${err.status}). Check again in a moment.`;
 }
+
+/** Google's own wording, with project numbers masked, for the connection test. */
+const googleSays = (err: unknown) => (err instanceof VisionError && err.message ? err.message.replace(/\d{6,}/g, '######').slice(0, 300) : undefined);
 
 export async function readDocuments(images: LoadedImage[]): Promise<ReaderResult> {
   if (!readerConnected()) return { reading: null, note: 'Google Vision is not connected yet.' };
@@ -140,12 +145,12 @@ export async function readDocuments(images: LoadedImage[]): Promise<ReaderResult
 const BLANK_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAS0lEQVR42u3PMQ0AAAwDoPo33UrYvQQckD4XAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAYHLAMpT0sIcNbcEAAAAAElFTkSuQmCC';
 
 /** Sends one blank image to Google Vision and reports whether it was accepted (uses one unit). */
-export async function testReader(): Promise<{ ok: boolean; note?: string }> {
+export async function testReader(): Promise<{ ok: boolean; note?: string; google?: string }> {
   if (!readerConnected()) return { ok: false, note: 'GOOGLE_VISION_API_KEY is not set on the server.' };
   try {
     const r = await annotate(BLANK_PNG, ['TEXT_DETECTION']);
     return r.error ? { ok: false, note: r.error.message?.slice(0, 300) } : { ok: true };
   } catch (err) {
-    return { ok: false, note: explain(err) };
+    return { ok: false, note: explain(err), google: googleSays(err) };
   }
 }
