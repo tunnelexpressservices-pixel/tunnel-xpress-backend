@@ -5,7 +5,7 @@ import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate, requireRole } from '../middleware/auth';
 import { emitDeliveryStatus, emitNotification, emitSupportMessage, isUserInRoom } from '../socket';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
-import { isChecking, queueDocumentCheck, queueUnchecked, readerConnected } from '../lib/documentCheck';
+import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentCheck';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -381,8 +381,6 @@ router.get(
           offline,
           busy,
         },
-        // Whether the document checker can read the photos, or only runs its basic checks.
-        documentReader: readerConnected(),
         riders: riders.map((r) => ({
           id: r.id,
           name: fullName(r.user),

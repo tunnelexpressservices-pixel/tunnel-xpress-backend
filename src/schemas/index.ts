@@ -189,6 +189,21 @@ export const submitVerificationSchema = z.object({
   plateNumber: z.string().min(1, 'Plate number is required'),
   vehicleColor: z.string().optional(),
   vehiclePhotoUrl: z.string().optional(),
+  // What the phone read from the photos (app 1.1.9+), for the document check.
+  photoReadings: z
+    .object({
+      text: z
+        .object({
+          idFront: z.string().max(8000),
+          idBack: z.string().max(8000),
+          permit: z.string().max(8000),
+          selfie: z.string().max(8000),
+          vehicle: z.string().max(8000),
+        })
+        .partial(),
+      selfieFaces: z.number().int().min(0).max(100).optional(),
+    })
+    .optional(),
 });
 
 export const reviewVerificationSchema = z.object({

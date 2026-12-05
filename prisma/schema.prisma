@@ -288,6 +288,10 @@ model RiderVerification {
   submittedAt     DateTime  @default(now())
   reviewedAt      DateTime?
 
+  // What the rider's phone read from the photos (text per photo, faces in the
+  // selfie). Sent by app 1.1.9+; null from older versions.
+  photoReadings Json?
+
   // Automatic document check (src/lib/documentCheck): what the photos show,
   // compared with what the rider typed and with other riders' submissions.
   checkReport  Json?

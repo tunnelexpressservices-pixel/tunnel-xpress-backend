@@ -1,6 +1,6 @@
 import { ageOn, codeKey, compareNames, dateIsPrinted, datesIn, daysBetween, findCode, findName, formatDate, idNumbersIn, nameKey, parseDate, platesIn, sameDate, today, type PrintedDate } from './compare';
 import { SLOT_NAMES, type LoadedImage, type Slot } from './images';
-import type { Reading, VehicleKind } from './reader';
+import type { Reading } from './reader';
 
 /**
  * Turns what was typed, what the photos show and what other riders submitted
@@ -10,6 +10,9 @@ import type { Reading, VehicleKind } from './reader';
  * The photos are read as text, so the question for each typed detail is
  * whether it can be found on the document.
  */
+
+/** Raised when the checks change, so riders still waiting are checked again. */
+export const REPORT_VERSION = 3;
 
 export type Result = 'pass' | 'warn' | 'fail' | 'info';
 export type Group = 'Photos' | 'Identity' | 'Selfie' | 'Permit' | 'Vehicle' | 'Other riders';
@@ -37,7 +40,7 @@ export interface OtherRider {
 
 export interface ReportInput {
   typed: { fullName: string; dateOfBirth: string; idType: string; permitType: string; permitNumber: string; permitExpiry: string; plateNumber: string };
-  account: { name: string; vehicleType: string; bankAccountName: string | null };
+  account: { name: string; bankAccountName: string | null };
   /** One entry per photo the rider sent. */
   images: LoadedImage[];
   reading: Reading | null;
@@ -47,11 +50,11 @@ export interface ReportInput {
 }
 
 export interface Report {
-  version: 2;
+  version: number;
   ranAt: string;
   verdict: Verdict;
   summary: string;
-  /** False when only the basic checks ran (photo reading off, or it failed). */
+  /** False when only the basic checks ran (the rider's app did not read the photos). */
   documentsRead: boolean;
   readerNote: string | null;
   checks: Check[];
@@ -62,8 +65,6 @@ export interface Report {
   /** Kept so later submissions can be compared with this one. */
   fingerprints: Partial<Record<Slot, string>>;
   idNumbers: string[];
-  /** Google Vision units this check used (the first 1,000 a month are free). */
-  units?: number;
 }
 
 type DocKind = 'nin' | 'voters_card' | 'drivers_licence' | 'passport';
@@ -80,11 +81,6 @@ const kindsIn = (text: string) => KIND_WORDING.filter(([, wording]) => wording.t
 
 // What each choice in the app should read as.
 const ID_KINDS: Record<string, DocKind> = { 'National ID (NIN)': 'nin', 'Voters ID': 'voters_card', "Driver's License": 'drivers_licence', 'International Passport': 'passport' };
-const VEHICLES: Record<string, { kinds: VehicleKind[]; words: string }> = {
-  BIKE: { kinds: ['motorcycle'], words: 'a bike rider' },
-  CAR: { kinds: ['car'], words: 'a car driver' },
-  VAN: { kinds: ['van', 'truck'], words: 'a van driver' },
-};
 
 const list = (items: string[]) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`);
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -137,7 +133,8 @@ export function buildReport(input: ReportInput): Report {
     }
   }
   if (!broken) add('Photos', 'files', 'pass', 'All photos open', `${plural(images.length, 'photo', 'photos')} received.`);
-  for (const slot of reading?.failed ?? []) add('Photos', `read_${slot}`, 'warn', `${SLOT_NAMES[slot]} could not be read`, 'Google Vision could not process this photo. Check again, and look at it yourself.');
+  // A photo the rider's phone could not read at all (not the same as a photo with no text in it).
+  if (reading) for (const image of images) if (image.slot !== 'selfie' && !image.problem && textOf(image.slot) === undefined) add('Photos', `read_${image.slot}`, 'warn', `${SLOT_NAMES[image.slot]} was not read`, "The rider's phone could not read this photo. Look at it yourself.");
 
   const bySame = new Map<string, Slot[]>();
   for (const image of images) if (image.fingerprint) bySame.set(image.fingerprint, [...(bySame.get(image.fingerprint) ?? []), image.slot]);
@@ -204,21 +201,21 @@ export function buildReport(input: ReportInput): Report {
   }
 
   // ─── Selfie ───────────────────────────────────────────
-  if (reading?.selfie) {
+  if (reading && (reading.selfieFaces !== null || textOf('selfie') !== undefined)) {
     const retake = 'Your selfie must be a photo of your own face, taken now, with nothing covering it. Please take it again.';
     const selfieText = textOf('selfie') ?? '';
-    const { faces, blurred, dark } = reading.selfie;
+    const faces = reading.selfieFaces;
     if (kindsIn(selfieText).length || lettersAndDigits(selfieText) >= 80) {
       add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(selfieText, 80))}.`, retake);
-    } else if (!faces) {
+    } else if (faces === 0) {
       add('Selfie', 'selfie', 'fail', 'No face found in the selfie', 'The photo does not show a face, or the face is covered.', retake);
-    } else if (faces > 1) {
+    } else if (faces !== null && faces > 1) {
       add('Selfie', 'selfie', 'warn', 'Selfie shows more than one face', `${faces} faces were found. It is not clear which is the rider.`, 'Your selfie must show only you. Please take it again.');
-    } else {
+    } else if (faces === 1) {
       add('Selfie', 'selfie', 'pass', 'Selfie shows one face', 'One person, and no document in the photo.');
+    } else {
+      add('Selfie', 'selfie', 'pass', 'Selfie is not a document', "No printed text was found in it. The rider's phone could not count faces, so look at the photo yourself.");
     }
-    const poor = [...(blurred ? ['blurry'] : []), ...(dark ? ['too dark'] : [])];
-    if (faces && poor.length) add('Selfie', 'selfie_quality', 'warn', 'Selfie is hard to see', `It is ${list(poor)}.`, `Your selfie is ${list(poor)}. Please take it again in good light.`);
   }
   add('Selfie', 'face', 'info', 'Compare the selfie with the ID photo yourself', 'The checker does not match faces. This step is still yours.');
 
@@ -264,14 +261,8 @@ export function buildReport(input: ReportInput): Report {
   const vehicleText = textOf('vehicle');
   if (!sent('vehicle')) {
     add('Vehicle', 'vehicle', 'info', 'No vehicle photo', 'The vehicle photo is optional, so the plate number was not checked against a photo.');
-  } else if (vehicleText !== undefined && reading?.vehicle) {
-    const { kinds, anyVehicle } = reading.vehicle;
-    const expected = VEHICLES[account.vehicleType];
+  } else if (vehicleText !== undefined) {
     const showPlate = 'Please send a photo of your vehicle with the number plate clearly visible.';
-    if (!anyVehicle) add('Vehicle', 'vehicle', 'warn', 'No vehicle could be made out in the photo', 'Look at the photo yourself.', showPlate);
-    else if (expected && kinds.length && !kinds.some((k) => expected.kinds.includes(k))) add('Vehicle', 'vehicle', 'warn', 'Vehicle is not what the rider registered', `Registered as ${expected.words}, but the photo looks like a ${list(kinds)}.`);
-    else add('Vehicle', 'vehicle', 'pass', 'Vehicle photo shows a vehicle', kinds.length ? `It looks like a ${kinds[0]}.` : 'A vehicle was found in the photo.');
-
     const plate = findCode(typed.plateNumber, vehicleText);
     const seen = platesIn(vehicleText);
     if (plate.match === 'same') add('Vehicle', 'plate', 'pass', 'Plate number is in the photo', `${quote(typed.plateNumber)} was found in it.`);
@@ -324,7 +315,7 @@ export function buildReport(input: ReportInput): Report {
     : null;
 
   return {
-    version: 2,
+    version: REPORT_VERSION,
     ranAt: input.now.toISOString(),
     verdict,
     summary,

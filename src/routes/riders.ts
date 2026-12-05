@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
@@ -343,13 +344,15 @@ router.post(
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
 
-    const body = req.body as Record<string, unknown>;
+    const { photoReadings, ...body } = req.body as Record<string, unknown>;
+    // Readings belong to these photos only: an older app sends none, and the last ones must not linger.
+    const readings = photoReadings ?? Prisma.DbNull;
 
     const verification = await prisma.riderVerification.upsert({
       where: { riderProfileId: profile.id },
-      create: { riderProfileId: profile.id, status: 'PENDING', submittedAt: new Date(), ...body } as any,
+      create: { riderProfileId: profile.id, status: 'PENDING', submittedAt: new Date(), ...body, photoReadings: readings } as any,
       // A new submission makes the previous check result stale.
-      update: { status: 'PENDING', rejectionReason: null, reviewedAt: null, submittedAt: new Date(), checkVerdict: null, checkedAt: null, ...body } as any,
+      update: { status: 'PENDING', rejectionReason: null, reviewedAt: null, submittedAt: new Date(), checkVerdict: null, checkedAt: null, ...body, photoReadings: readings } as any,
     });
 
     await prisma.riderProfile.update({

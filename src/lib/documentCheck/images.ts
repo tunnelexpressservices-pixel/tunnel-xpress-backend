@@ -14,31 +14,23 @@ export const SLOT_NAMES: Record<Slot, string> = {
   vehicle: 'Vehicle photo',
 };
 
-type MediaType = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
-
 export interface LoadedImage {
   slot: Slot;
   /** Why the photo could not be used, in words the reviewer can act on. */
   problem?: 'missing' | 'not_ours' | 'not_an_image';
   /** SHA-256 of the file as uploaded: the same file always gives the same value. */
   fingerprint?: string;
-  /** A copy small enough to send to the reader. Absent when the file is too large to send. */
-  forReader?: { mediaType: MediaType; data: string };
 }
 
 const MAX_DOWNLOAD = 15 * 1024 * 1024;
-// Sent as-is below this size; larger files are fetched again as a resized copy.
-const SEND_AS_IS = 1.5 * 1024 * 1024;
-const MAX_SEND = 3.5 * 1024 * 1024;
 const UPLOADS_DIR = path.join(__dirname, '../../../uploads');
 
-function sniff(buf: Buffer): MediaType | null {
-  if (buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
-  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
-  if (buf.toString('latin1', 0, 4) === 'GIF8') return 'image/gif';
-  return null;
+function isImage(buf: Buffer): boolean {
+  if (buf.length < 12) return false;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return true;
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return true;
+  return buf.toString('latin1', 0, 4) === 'GIF8';
 }
 
 async function download(url: string): Promise<Buffer | null> {
@@ -75,32 +67,13 @@ function locate(url: string): { kind: 'cloudinary'; url: URL } | { kind: 'local'
   return { kind: 'cloudinary', url: parsed };
 }
 
-/** Cloudinary serves a resized JPEG when a transformation is added after /upload/. */
-const resized = (url: URL) => url.href.replace('/image/upload/', '/image/upload/c_limit,w_1800,h_1800,q_auto:good,f_jpg/');
-
 export async function loadImage(slot: Slot, url: string): Promise<LoadedImage> {
   const where = locate(url);
   if (!where) return { slot, problem: 'not_ours' };
 
-  const original = where.kind === 'local' ? await fs.readFile(where.file).catch(() => null) : await download(where.url.href);
-  if (!original) return { slot, problem: 'missing' };
+  const file = where.kind === 'local' ? await fs.readFile(where.file).catch(() => null) : await download(where.url.href);
+  if (!file) return { slot, problem: 'missing' };
 
-  const fingerprint = crypto.createHash('sha256').update(original).digest('hex');
-  const mediaType = sniff(original);
-
-  if (mediaType && original.length <= SEND_AS_IS) {
-    return { slot, fingerprint, forReader: { mediaType, data: original.toString('base64') } };
-  }
-  if (where.kind === 'cloudinary') {
-    const small = await download(resized(where.url));
-    if (small && sniff(small) && small.length <= MAX_SEND) {
-      return { slot, fingerprint, forReader: { mediaType: sniff(small)!, data: small.toString('base64') } };
-    }
-  }
-  if (!mediaType) return { slot, fingerprint, problem: 'not_an_image' };
-  return {
-    slot,
-    fingerprint,
-    forReader: original.length <= MAX_SEND ? { mediaType, data: original.toString('base64') } : undefined,
-  };
+  const fingerprint = crypto.createHash('sha256').update(file).digest('hex');
+  return isImage(file) ? { slot, fingerprint } : { slot, fingerprint, problem: 'not_an_image' };
 }
