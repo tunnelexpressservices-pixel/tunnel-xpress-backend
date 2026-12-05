@@ -1,11 +1,14 @@
-import { ageOn, codeKey, compareCodes, compareNames, daysBetween, formatDate, nameKey, parseDate, sameDate, today, type Ymd } from './compare';
+import { ageOn, codeKey, compareNames, dateIsPrinted, datesIn, daysBetween, findCode, findName, formatDate, idNumbersIn, nameKey, parseDate, platesIn, sameDate, today, type PrintedDate } from './compare';
 import { SLOT_NAMES, type LoadedImage, type Slot } from './images';
-import type { Reading } from './reader';
+import type { Reading, VehicleKind } from './reader';
 
 /**
  * Turns what was typed, what the photos show and what other riders submitted
  * into a list of checks the reviewer can read at a glance. No I/O here: the
  * decisions are plain code, so the same inputs always give the same report.
+ *
+ * The photos are read as text, so the question for each typed detail is
+ * whether it can be found on the document.
  */
 
 export type Result = 'pass' | 'warn' | 'fail' | 'info';
@@ -28,7 +31,7 @@ export interface OtherRider {
   dateOfBirth: string;
   plateNumber: string;
   permitNumber: string;
-  idNumber: string | null;
+  idNumbers: string[];
   fingerprints: string[];
 }
 
@@ -44,58 +47,43 @@ export interface ReportInput {
 }
 
 export interface Report {
-  version: 1;
+  version: 2;
   ranAt: string;
   verdict: Verdict;
   summary: string;
-  /** False when only the basic checks ran (no reader, or the reader failed). */
+  /** False when only the basic checks ran (photo reading off, or it failed). */
   documentsRead: boolean;
   readerNote: string | null;
   checks: Check[];
-  /** What the photos say, for showing next to what the rider typed. */
-  read: {
-    id: { kind: string; name: string | null; dateOfBirth: string | null; number: string | null; expiry: string | null };
-    permit: { kind: string; name: string | null; number: string | null; expiry: string | null; classes: string | null };
-    vehicle: { kind: string; plate: string | null; colour: string | null } | null;
-  } | null;
+  /** The text read from each photo, so the reviewer can see what the checks were based on. */
+  read: { id: string | null; permit: string | null; vehicle: string | null } | null;
   /** A ready-to-send message for the rider, built from the problems they can fix. */
   suggestedMessage: string | null;
   /** Kept so later submissions can be compared with this one. */
   fingerprints: Partial<Record<Slot, string>>;
-  idNumber: string | null;
-  reader?: { model: string; inputTokens: number; outputTokens: number };
+  idNumbers: string[];
+  /** Google Vision units this check used (the first 1,000 a month are free). */
+  units?: number;
 }
 
-// What each choice in the app accepts.
-const ID_KINDS: Record<string, Reading['id']['kind'][]> = {
-  'National ID (NIN)': ['national_id_card', 'nin_slip'],
-  'Voters ID': ['voters_card'],
-  "Driver's License": ['drivers_licence'],
-  'International Passport': ['international_passport'],
-};
-const PERMIT_KINDS: Record<string, Reading['permit']['kind'][]> = {
-  "Driver's License": ['drivers_licence'],
-  'Rider Permit': ['riders_permit'],
-  'Motorcycle License': ['drivers_licence', 'riders_permit'],
-};
-const VEHICLES: Record<string, { kinds: NonNullable<Reading['vehicle']>['kind'][]; words: string }> = {
-  BIKE: { kinds: ['motorcycle', 'scooter'], words: 'a bike rider' },
+type DocKind = 'nin' | 'voters_card' | 'drivers_licence' | 'passport';
+
+// The wording printed on each kind of Nigerian document.
+const KIND_WORDING: [DocKind, RegExp][] = [
+  ['nin', /national identi(ty|fication)|\bnimc\b|\bnin\b/i],
+  ['voters_card', /voter|\binec\b|electoral commission/i],
+  ['drivers_licence', /driver'?s?\s+licen[cs]e|\bfrsc\b|road safety/i],
+  ['passport', /passport|p<nga/i],
+];
+const KIND_WORDS: Record<DocKind, string> = { nin: 'a National ID / NIN slip', voters_card: "a voter's card", drivers_licence: "a driver's licence", passport: 'a passport' };
+const kindsIn = (text: string) => KIND_WORDING.filter(([, wording]) => wording.test(text)).map(([kind]) => kind);
+
+// What each choice in the app should read as.
+const ID_KINDS: Record<string, DocKind> = { 'National ID (NIN)': 'nin', 'Voters ID': 'voters_card', "Driver's License": 'drivers_licence', 'International Passport': 'passport' };
+const VEHICLES: Record<string, { kinds: VehicleKind[]; words: string }> = {
+  BIKE: { kinds: ['motorcycle'], words: 'a bike rider' },
   CAR: { kinds: ['car'], words: 'a car driver' },
   VAN: { kinds: ['van', 'truck'], words: 'a van driver' },
-};
-
-type Problem = Reading['id']['problems'][number];
-const FAKE: Partial<Record<Problem, string>> = { looks_edited: 'looks edited', sample_or_specimen: 'is marked as a sample' };
-const COPY: Partial<Record<Problem, string>> = {
-  photo_of_a_screen: 'a photo of a screen, not the real thing',
-  photocopy_or_printout: 'a photocopy or printout, not the real thing',
-};
-const POOR: Partial<Record<Problem, string>> = {
-  blurry: 'blurry',
-  too_dark: 'too dark',
-  glare: 'covered by glare',
-  cut_off: 'cut off at the edge',
-  partly_covered: 'partly covered',
 };
 
 const list = (items: string[]) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`);
@@ -103,10 +91,15 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 const quote = (s: string) => `“${s.trim()}”`;
 /** For the middle of a sentence: "Selfie" → "selfie", but "ID (front)" stays as it is. */
 const inSentence = (name: string) => (name.startsWith('ID') ? name : name[0].toLowerCase() + name.slice(1));
-const isoToWords = (iso: string | null) => {
-  const d = parseDate(iso);
-  return d ? formatDate(d) : iso;
+const cap = (word: string) => word[0].toUpperCase() + word.slice(1);
+const lettersAndDigits = (text: string) => text.replace(/[^A-Za-z0-9]/g, '').length;
+/** Too little text to be a readable document. */
+const unreadable = (text: string) => lettersAndDigits(text) < 25;
+const snippet = (text: string, max: number) => {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
+const datesInWords = (dates: PrintedDate[]) => list(dates.slice(0, 5).map((d) => (d.short ? `${formatDate(d).slice(0, -4)}’${String(d.y).slice(2)}` : formatDate(d))));
 
 export function buildReport(input: ReportInput): Report {
   const { typed, account, images, reading, others } = input;
@@ -115,6 +108,18 @@ export function buildReport(input: ReportInput): Report {
   const add = (group: Group, id: string, result: Result, title: string, detail: string, riderMessage?: string) =>
     checks.push({ id, group, title, result, detail, ...(riderMessage ? { riderMessage } : {}) });
   const sent = (slot: Slot) => images.find((i) => i.slot === slot);
+  /** The text read from a photo; undefined when that photo was not read. */
+  const textOf = (slot: Slot) => reading?.text[slot];
+
+  /** Is the typed name on this document? */
+  const checkName = (group: Group, id: string, doc: string, text: string, another: string, riderMessage: string) => {
+    const { found, missing } = findName(typed.fullName, text);
+    const names = (parts: string[]) => list(parts.map((p) => quote(cap(p))));
+    if (!missing.length) add(group, id, 'pass', `Name is on the ${doc}`, `${names(found)} ${found.length === 1 ? 'was' : 'were'} found on it.`);
+    else if (found.length >= 2) add(group, id, 'warn', `Part of the name is not on the ${doc}`, `${names(missing)} ${missing.length === 1 ? 'was' : 'were'} not found on it. Found: ${names(found)}.`);
+    else if (found.length) add(group, id, 'fail', another, `Only ${names(found)} was found on the ${doc}; ${names(missing)} ${missing.length === 1 ? 'was' : 'were'} not.`, riderMessage);
+    else add(group, id, 'fail', another, `None of ${quote(typed.fullName)} was found on the ${doc}.`, riderMessage);
+  };
 
   // ─── Photos ───────────────────────────────────────────
   let broken = 0;
@@ -132,87 +137,48 @@ export function buildReport(input: ReportInput): Report {
     }
   }
   if (!broken) add('Photos', 'files', 'pass', 'All photos open', `${plural(images.length, 'photo', 'photos')} received.`);
+  for (const slot of reading?.failed ?? []) add('Photos', `read_${slot}`, 'warn', `${SLOT_NAMES[slot]} could not be read`, 'Google Vision could not process this photo. Check again, and look at it yourself.');
 
   const bySame = new Map<string, Slot[]>();
   for (const image of images) if (image.fingerprint) bySame.set(image.fingerprint, [...(bySame.get(image.fingerprint) ?? []), image.slot]);
   for (const slots of bySame.values()) {
     if (slots.length < 2) continue;
     const names = list(slots.map((s) => inSentence(SLOT_NAMES[s])));
-    const licenceAsBoth = slots.length === 2 && slots.includes('idFront') && slots.includes('permit') && ID_KINDS[typed.idType]?.includes('drivers_licence');
+    const licenceAsBoth = slots.length === 2 && slots.includes('idFront') && slots.includes('permit') && ID_KINDS[typed.idType] === 'drivers_licence';
     if (licenceAsBoth) add('Photos', 'same_photo', 'info', 'Same photo used for the ID and the permit', "That is fine here: the rider's driver's licence is both.");
     else add('Photos', 'same_photo', 'fail', 'Same photo used twice', `The ${names} are the exact same file.`, `You sent the same photo for your ${names}. Please send a separate photo for each.`);
   }
 
-  if (reading) {
-    const photos: { name: string; problems: Problem[]; notes: string }[] = [
-      { name: 'ID', ...reading.id },
-      { name: 'Selfie', ...reading.selfie },
-      { name: 'Permit', ...reading.permit },
-      ...(reading.vehicle ? [{ name: 'Vehicle photo', ...reading.vehicle }] : []),
-    ];
-    let flagged = 0;
-    for (const photo of photos) {
-      const note = photo.notes ? ` ${photo.notes}` : '';
-      const key = photo.name.toLowerCase().replace(/\W+/g, '_');
-      const lower = inSentence(photo.name);
-      const direct = photo.name === 'Selfie' ? 'Your selfie must be taken directly with your camera, not a photo of a screen or of another photo. Please take it again.' : `Your ${lower} must be a direct photo of the real thing, not a screen or a photocopy. Please take it again.`;
-      const fake = photo.problems.flatMap((p) => FAKE[p] ?? []);
-      const copy = photo.problems.flatMap((p) => COPY[p] ?? []);
-      const poor = photo.problems.flatMap((p) => POOR[p] ?? []);
-      if (fake.length) add('Photos', `genuine_${key}`, 'fail', `${photo.name} may not be genuine`, `It ${list(fake)}.${note}`);
-      if (copy.length) add('Photos', `direct_${key}`, 'warn', `${photo.name} is not a direct photo`, `It is ${list(copy)}.${fake.length ? '' : note}`, direct);
-      if (poor.length) add('Photos', `quality_${key}`, 'warn', `${photo.name} is hard to see`, `It is ${list(poor)}.${fake.length || copy.length ? '' : note}`, `Your ${lower} is ${list(poor)}. Please take a clear, well-lit photo with everything in view.`);
-      flagged += fake.length + copy.length + poor.length;
-    }
-    if (!flagged) add('Photos', 'quality', 'pass', 'Photos are clear and direct', 'No sign of screens, photocopies or editing.');
-  }
-
   // ─── Identity ─────────────────────────────────────────
   const typedBirth = parseDate(typed.dateOfBirth);
-  if (reading) {
-    const id = reading.id;
-    const accepted = ID_KINDS[typed.idType];
-    const realId = id.kind !== 'not_an_id' && id.kind !== 'unreadable';
-    if (id.kind === 'not_an_id') {
-      add('Identity', 'id_type', 'fail', 'ID photo is not an ID', `It shows ${id.kind_in_words}.`, `The photo you sent as your ID is not an ID. Please send a clear photo of your ${typed.idType}.`);
-    } else if (id.kind === 'unreadable') {
-      add('Identity', 'id_type', 'fail', 'ID cannot be read', id.notes || 'Nothing on it is legible.', 'Your ID photo cannot be read. Please take a clear, well-lit photo of it.');
-    } else if (accepted && !accepted.includes(id.kind)) {
-      add('Identity', 'id_type', 'warn', 'ID is not the type the rider chose', `Rider chose ${typed.idType}, but the photo shows ${id.kind_in_words}.`);
+  const idText = textOf('idFront') === undefined ? undefined : [textOf('idFront'), textOf('idBack')].filter(Boolean).join('\n');
+  if (idText !== undefined) {
+    if (unreadable(idText)) {
+      add('Identity', 'id_read', 'fail', 'ID cannot be read', 'Almost no text was found in the photo. It may be blurry, too dark, or not an ID.', 'Your ID photo cannot be read. Please take a clear, well-lit photo of it.');
     } else {
-      add('Identity', 'id_type', 'pass', 'ID is the type the rider chose', `The photo shows ${id.kind_in_words}.`);
-    }
+      const want = ID_KINDS[typed.idType];
+      const kinds = kindsIn(idText);
+      if (want && kinds.includes(want)) add('Identity', 'id_type', 'pass', 'ID is the type the rider chose', `It reads as ${KIND_WORDS[want]}.`);
+      else if (kinds.length) add('Identity', 'id_type', 'warn', 'ID is not the type the rider chose', `Rider chose ${typed.idType}, but the photo reads as ${list(kinds.map((k) => KIND_WORDS[k]))}.`);
+      else add('Identity', 'id_type', 'warn', 'Could not tell what kind of ID this is', 'None of the usual wording was found on it. Look at the photo yourself.');
 
-    if (realId) {
-      if (!id.full_name) {
-        add('Identity', 'id_name', 'warn', 'Name on the ID could not be read', `Rider typed ${quote(typed.fullName)}. Compare it with the ID yourself.`);
-      } else {
-        const match = compareNames(id.full_name, typed.fullName);
-        const both = `ID says ${quote(id.full_name)}, rider typed ${quote(typed.fullName)}.`;
-        if (match === 'same') add('Identity', 'id_name', 'pass', 'Name matches the ID', both);
-        else if (match === 'close') add('Identity', 'id_name', 'warn', 'Name is slightly different from the ID', both);
-        else add('Identity', 'id_name', 'fail', 'Name does not match the ID', both, `The name you typed (${typed.fullName.trim()}) is not the name on your ID. Please type your name exactly as it appears on the ID.`);
+      checkName('Identity', 'id_name', 'ID', idText, 'Name does not match the ID', `The name you typed (${typed.fullName.trim()}) is not the name on your ID. Please type your name exactly as it appears on the ID.`);
+
+      const dates = datesIn(idText);
+      if (typedBirth) {
+        const swapped = dates.some((d) => !d.short && d.y === typedBirth.y && d.d === typedBirth.m && d.m === typedBirth.d);
+        if (dateIsPrinted(typedBirth, dates)) add('Identity', 'id_birth', 'pass', 'Date of birth is on the ID', `${formatDate(typedBirth)}.`);
+        else if (!dates.length) add('Identity', 'id_birth', 'warn', 'No date could be read on the ID', `Rider typed ${formatDate(typedBirth)}. Compare it with the ID yourself.`);
+        else if (swapped) add('Identity', 'id_birth', 'warn', 'Day and month of birth look swapped', `Rider typed ${formatDate(typedBirth)}. Dates on the ID: ${datesInWords(dates)}.`);
+        else add('Identity', 'id_birth', 'fail', 'Date of birth is not on the ID', `Rider typed ${formatDate(typedBirth)}. Dates on the ID: ${datesInWords(dates)}.`, 'The date of birth you typed is not the one on your ID. Please enter it exactly as it appears on the ID.');
       }
 
-      const readBirth = parseDate(id.date_of_birth);
-      if (!readBirth) {
-        add('Identity', 'id_birth', 'warn', 'Date of birth on the ID could not be read', `Rider typed ${quote(typed.dateOfBirth)}. Compare it with the ID yourself.`);
-      } else if (typedBirth) {
-        const both = `ID says ${formatDate(readBirth)}, rider typed ${formatDate(typedBirth)}.`;
-        const swapped = readBirth.y === typedBirth.y && readBirth.d === typedBirth.m && readBirth.m === typedBirth.d;
-        if (sameDate(readBirth, typedBirth)) add('Identity', 'id_birth', 'pass', 'Date of birth matches the ID', `${formatDate(readBirth)}.`);
-        else if (swapped) add('Identity', 'id_birth', 'warn', 'Day and month of birth look swapped', both);
-        else add('Identity', 'id_birth', 'fail', 'Date of birth does not match the ID', both, 'The date of birth you typed is not the one on your ID. Please enter it exactly as it appears on the ID.');
-      }
-
-      const expiry = parseDate(id.expiry_date);
-      if (expiry && daysBetween(now, expiry) < 0) add('Identity', 'id_expiry', 'fail', 'ID has expired', `It expired on ${formatDate(expiry)}.`, 'Your ID has expired. Please send an ID that is still valid.');
-      else if (expiry) add('Identity', 'id_expiry', 'pass', 'ID is in date', `Valid until ${formatDate(expiry)}.`);
-
-      if (sent('idBack')) {
-        if (id.back === 'same_document') add('Identity', 'id_back', 'pass', 'Back of the ID matches the front', 'Both photos are of the same document.');
-        else if (id.back === 'different_document') add('Identity', 'id_back', 'fail', 'Back photo is not the back of this ID', 'The front and back photos show different documents.', 'The back photo you sent is not the back of your ID. Please send the back of the same ID.');
-        else add('Identity', 'id_back', 'info', 'Back of the ID', 'Could not tell whether it belongs to the same document. Look at it yourself.');
+      // Licences and passports print an expiry date, which is the latest date on them.
+      const full = dates.filter((d) => !d.short);
+      if ((want === 'drivers_licence' || want === 'passport') && full.length) {
+        const latest = full.reduce((a, b) => (daysBetween(a, b) > 0 ? b : a));
+        if (daysBetween(now, latest) < 0) add('Identity', 'id_expiry', 'warn', 'ID may have expired', `The latest date on it is ${formatDate(latest)}.`, 'Your ID looks expired. Please send an ID that is still valid.');
+        else add('Identity', 'id_expiry', 'pass', 'ID is in date', `It shows a date in the future: ${formatDate(latest)}.`);
       }
     }
   }
@@ -238,152 +204,107 @@ export function buildReport(input: ReportInput): Report {
   }
 
   // ─── Selfie ───────────────────────────────────────────
-  if (reading) {
+  if (reading?.selfie) {
     const retake = 'Your selfie must be a photo of your own face, taken now, with nothing covering it. Please take it again.';
-    const note = reading.selfie.notes;
-    switch (reading.selfie.kind) {
-      case 'one_person_live':
-        add('Selfie', 'selfie', 'pass', 'Selfie shows one person', 'A direct photo with the face visible.');
-        break;
-      case 'a_document':
-        add('Selfie', 'selfie', 'fail', 'Selfie is a photo of a document', note || 'The rider sent a document instead of a photo of themselves.', retake);
-        break;
-      case 'a_photo_or_screen':
-        add('Selfie', 'selfie', 'fail', 'Selfie is a photo of another photo or a screen', note || 'It is not a direct photo of a person.', retake);
-        break;
-      case 'face_hidden':
-        add('Selfie', 'selfie', 'fail', 'Face is hidden in the selfie', note || 'The face cannot be seen.', retake);
-        break;
-      case 'no_person':
-        add('Selfie', 'selfie', 'fail', 'Selfie does not show a person', note || 'There is no person in the photo.', retake);
-        break;
-      case 'several_people':
-        add('Selfie', 'selfie', 'warn', 'Selfie shows more than one person', note || 'It is not clear which person is the rider.', 'Your selfie must show only you. Please take it again.');
-        break;
-      default:
-        add('Selfie', 'selfie', 'warn', 'Selfie is unclear', note || 'Could not tell what the photo shows.', retake);
+    const selfieText = textOf('selfie') ?? '';
+    const { faces, blurred, dark } = reading.selfie;
+    if (kindsIn(selfieText).length || lettersAndDigits(selfieText) >= 80) {
+      add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(selfieText, 80))}.`, retake);
+    } else if (!faces) {
+      add('Selfie', 'selfie', 'fail', 'No face found in the selfie', 'The photo does not show a face, or the face is covered.', retake);
+    } else if (faces > 1) {
+      add('Selfie', 'selfie', 'warn', 'Selfie shows more than one face', `${faces} faces were found. It is not clear which is the rider.`, 'Your selfie must show only you. Please take it again.');
+    } else {
+      add('Selfie', 'selfie', 'pass', 'Selfie shows one face', 'One person, and no document in the photo.');
     }
+    const poor = [...(blurred ? ['blurry'] : []), ...(dark ? ['too dark'] : [])];
+    if (faces && poor.length) add('Selfie', 'selfie_quality', 'warn', 'Selfie is hard to see', `It is ${list(poor)}.`, `Your selfie is ${list(poor)}. Please take it again in good light.`);
   }
-  const noPortrait = reading && reading.id.kind !== 'not_an_id' && reading.id.kind !== 'unreadable' && !reading.id.shows_holder_photo;
-  if (noPortrait) add('Selfie', 'face', 'warn', 'The ID has no photo of its holder', 'There is nothing to compare the selfie with. Ask for an ID that carries a photo.');
-  else add('Selfie', 'face', 'info', 'Compare the selfie with the ID photo yourself', 'The checker does not match faces. This step is still yours.');
+  add('Selfie', 'face', 'info', 'Compare the selfie with the ID photo yourself', 'The checker does not match faces. This step is still yours.');
 
   // ─── Permit ───────────────────────────────────────────
   const typedExpiry = parseDate(typed.permitExpiry);
-  let readExpiry: Ymd | null = null;
   if (!typedExpiry) add('Permit', 'permit_expiry_typed', 'warn', 'Permit expiry typed is not a real date', `Rider typed ${quote(typed.permitExpiry)}.`, 'Please enter your permit expiry date as DD/MM/YYYY.');
 
-  if (reading) {
-    const permit = reading.permit;
-    const accepted = PERMIT_KINDS[typed.permitType];
-    const realPermit = permit.kind !== 'not_a_permit' && permit.kind !== 'unreadable';
-    if (permit.kind === 'not_a_permit') {
-      add('Permit', 'permit_type', 'fail', 'Permit photo is not a permit', `It shows ${permit.kind_in_words}.`, `The photo you sent as your permit is not a permit or licence. Please send a clear photo of your ${typed.permitType}.`);
-    } else if (permit.kind === 'unreadable') {
-      add('Permit', 'permit_type', 'fail', 'Permit cannot be read', permit.notes || 'Nothing on it is legible.', 'Your permit photo cannot be read. Please take a clear, well-lit photo of it.');
-    } else if (permit.kind === 'learners_permit') {
-      add('Permit', 'permit_type', 'warn', "This is a learner's permit", `The photo shows ${permit.kind_in_words}.`);
-    } else if (accepted && !accepted.includes(permit.kind)) {
-      add('Permit', 'permit_type', 'warn', 'Permit is not the type the rider chose', `Rider chose ${typed.permitType}, but the photo shows ${permit.kind_in_words}.`);
+  const permitText = textOf('permit');
+  if (permitText !== undefined) {
+    if (unreadable(permitText)) {
+      add('Permit', 'permit_read', 'fail', 'Permit cannot be read', 'Almost no text was found in the photo. It may be blurry, too dark, or not a permit.', 'Your permit photo cannot be read. Please take a clear, well-lit photo of it.');
     } else {
-      add('Permit', 'permit_type', 'pass', 'Permit is the type the rider chose', `The photo shows ${permit.kind_in_words}.`);
-    }
+      const kinds = kindsIn(permitText);
+      if (kinds.includes('drivers_licence')) add('Permit', 'permit_type', 'pass', "Permit reads as a driver's licence", 'The usual licence wording was found on it.');
+      else if (/permit|rider|motor\s?cycle/i.test(permitText)) add('Permit', 'permit_type', 'pass', 'Permit reads as a rider permit', 'Permit wording was found on it.');
+      else if (kinds.length) add('Permit', 'permit_type', 'fail', 'Permit photo is a different document', `It reads as ${list(kinds.map((k) => KIND_WORDS[k]))}, not a licence or permit.`, `The photo you sent as your permit is not a permit or licence. Please send a clear photo of your ${typed.permitType}.`);
+      else add('Permit', 'permit_type', 'warn', 'Could not tell what kind of permit this is', 'No licence or permit wording was found on it. Look at the photo yourself.');
 
-    if (realPermit) {
-      if (!permit.number) {
-        add('Permit', 'permit_number', 'warn', 'Permit number could not be read', `Rider typed ${quote(typed.permitNumber)}. Compare it with the photo yourself.`);
-      } else {
-        const match = compareCodes(permit.number, typed.permitNumber);
-        const both = `Permit shows ${quote(permit.number)}, rider typed ${quote(typed.permitNumber)}.`;
-        if (match === 'same') add('Permit', 'permit_number', 'pass', 'Permit number matches', both);
-        else if (match === 'close') add('Permit', 'permit_number', 'warn', 'Permit number is one character off', both);
-        else add('Permit', 'permit_number', 'fail', 'Permit number does not match', both, 'The permit number you typed is not the one on your permit. Please check it and type it exactly.');
-      }
+      const number = findCode(typed.permitNumber, permitText);
+      if (number.match === 'same') add('Permit', 'permit_number', 'pass', 'Permit number is on the permit', `${quote(typed.permitNumber)} was found on it.`);
+      else if (number.match === 'close') add('Permit', 'permit_number', 'warn', 'Permit number is one character off', number.seen ? `Rider typed ${quote(typed.permitNumber)}; the permit reads ${quote(number.seen)}.` : `${quote(typed.permitNumber)} matches the permit only if look-alike characters are swapped (O and 0, I and 1, S and 5, B and 8).`);
+      else add('Permit', 'permit_number', 'fail', 'Permit number is not on the permit', `${quote(typed.permitNumber)} was not found in the photo.`, 'The permit number you typed is not the one on your permit. Please check it and type it exactly.');
 
-      if (!permit.full_name) {
-        add('Permit', 'permit_name', 'warn', 'Name on the permit could not be read', `It should be ${quote(typed.fullName)}. Compare it with the photo yourself.`);
-      } else {
-        // Against the name on the ID when it was read: the question is whether both documents belong to one person.
-        const idName = reading.id.full_name;
-        const match = compareNames(permit.full_name, idName ?? typed.fullName);
-        const both = idName ? `Permit says ${quote(permit.full_name)}, ID says ${quote(idName)}.` : `Permit says ${quote(permit.full_name)}, rider typed ${quote(typed.fullName)}.`;
-        if (match === 'same') add('Permit', 'permit_name', 'pass', "Permit is in the rider's name", both);
-        else if (match === 'close') add('Permit', 'permit_name', 'warn', 'Name on the permit is slightly different', both);
-        else add('Permit', 'permit_name', 'fail', 'Permit is in another name', both, 'The permit you sent is in a different name from your ID. Please send your own permit.');
-      }
+      checkName('Permit', 'permit_name', 'permit', permitText, 'Permit is in another name', 'The permit you sent is in a different name from the one you typed. Please send your own permit.');
 
-      readExpiry = parseDate(permit.expiry_date);
-      if (!readExpiry) {
-        add('Permit', 'permit_expiry_read', 'warn', 'Expiry date on the permit could not be read', `Rider typed ${quote(typed.permitExpiry)}. Compare it with the photo yourself.`);
-      } else if (typedExpiry && !sameDate(readExpiry, typedExpiry)) {
-        add('Permit', 'permit_expiry_read', 'fail', 'Permit expiry date does not match', `Permit shows ${formatDate(readExpiry)}, rider typed ${formatDate(typedExpiry)}.`, 'The expiry date you typed is not the one on your permit. Please check it.');
+      const dates = datesIn(permitText);
+      if (typedExpiry) {
+        if (dateIsPrinted(typedExpiry, dates)) add('Permit', 'permit_expiry_read', 'pass', 'Expiry date is on the permit', `${formatDate(typedExpiry)}.`);
+        else if (!dates.length) add('Permit', 'permit_expiry_read', 'warn', 'No date could be read on the permit', `Rider typed ${formatDate(typedExpiry)}. Compare it with the photo yourself.`);
+        else add('Permit', 'permit_expiry_read', 'fail', 'Expiry date is not on the permit', `Rider typed ${formatDate(typedExpiry)}. Dates on the permit: ${datesInWords(dates)}.`, 'The expiry date you typed is not the one on your permit. Please check it.');
       }
     }
   }
 
-  const expiry = readExpiry ?? typedExpiry;
-  if (expiry) {
-    const days = daysBetween(now, expiry);
-    if (days < 0) add('Permit', 'permit_valid', 'fail', 'Permit has expired', `It expired on ${formatDate(expiry)}.`, 'Your permit has expired. Please renew it and send the new one.');
-    else if (days <= 30) add('Permit', 'permit_valid', 'warn', 'Permit expires soon', `It expires on ${formatDate(expiry)}, in ${plural(days, 'day', 'days')}.`);
-    else add('Permit', 'permit_valid', 'pass', 'Permit is in date', `Valid until ${formatDate(expiry)}.`);
+  if (typedExpiry) {
+    const days = daysBetween(now, typedExpiry);
+    if (days < 0) add('Permit', 'permit_valid', 'fail', 'Permit has expired', `It expired on ${formatDate(typedExpiry)}.`, 'Your permit has expired. Please renew it and send the new one.');
+    else if (days <= 30) add('Permit', 'permit_valid', 'warn', 'Permit expires soon', `It expires on ${formatDate(typedExpiry)}, in ${plural(days, 'day', 'days')}.`);
+    else add('Permit', 'permit_valid', 'pass', 'Permit is in date', `Valid until ${formatDate(typedExpiry)}.`);
   }
 
   // ─── Vehicle ──────────────────────────────────────────
+  const vehicleText = textOf('vehicle');
   if (!sent('vehicle')) {
     add('Vehicle', 'vehicle', 'info', 'No vehicle photo', 'The vehicle photo is optional, so the plate number was not checked against a photo.');
-  } else if (reading?.vehicle) {
-    const vehicle = reading.vehicle;
+  } else if (vehicleText !== undefined && reading?.vehicle) {
+    const { kinds, anyVehicle } = reading.vehicle;
     const expected = VEHICLES[account.vehicleType];
-    const shown = `a ${vehicle.kind}`;
-    if (vehicle.kind === 'no_vehicle') {
-      add('Vehicle', 'vehicle', 'fail', 'Vehicle photo does not show a vehicle', vehicle.notes || 'There is no vehicle in the photo.', 'The vehicle photo you sent does not show your vehicle. Please send a photo of it with the number plate visible.');
-    } else if (vehicle.kind === 'unclear') {
-      add('Vehicle', 'vehicle', 'warn', 'Vehicle in the photo is unclear', vehicle.notes || 'Could not tell what kind of vehicle it is.');
-    } else if (expected && !expected.kinds.includes(vehicle.kind)) {
-      add('Vehicle', 'vehicle', 'warn', 'Vehicle is not what the rider registered', `Registered as ${expected.words}, but the photo shows ${shown}.`);
-    } else {
-      add('Vehicle', 'vehicle', 'pass', 'Vehicle matches the registration', `The photo shows ${shown}${vehicle.colour ? ` (${vehicle.colour.toLowerCase()})` : ''}.`);
-    }
+    const showPlate = 'Please send a photo of your vehicle with the number plate clearly visible.';
+    if (!anyVehicle) add('Vehicle', 'vehicle', 'warn', 'No vehicle could be made out in the photo', 'Look at the photo yourself.', showPlate);
+    else if (expected && kinds.length && !kinds.some((k) => expected.kinds.includes(k))) add('Vehicle', 'vehicle', 'warn', 'Vehicle is not what the rider registered', `Registered as ${expected.words}, but the photo looks like a ${list(kinds)}.`);
+    else add('Vehicle', 'vehicle', 'pass', 'Vehicle photo shows a vehicle', kinds.length ? `It looks like a ${kinds[0]}.` : 'A vehicle was found in the photo.');
 
-    if (vehicle.kind !== 'no_vehicle') {
-      if (!vehicle.plate_number) {
-        add('Vehicle', 'plate', 'warn', 'Plate number cannot be seen in the photo', `Rider typed ${quote(typed.plateNumber)}.`, 'The number plate is not visible in your vehicle photo. Please send a photo that shows it clearly.');
-      } else {
-        const match = compareCodes(vehicle.plate_number, typed.plateNumber);
-        const both = `Photo shows ${quote(vehicle.plate_number)}, rider typed ${quote(typed.plateNumber)}.`;
-        if (match === 'same') add('Vehicle', 'plate', 'pass', 'Plate number matches the photo', both);
-        else if (match === 'close') add('Vehicle', 'plate', 'warn', 'Plate number is one character off', both);
-        else add('Vehicle', 'plate', 'fail', 'Plate number does not match the photo', both, 'The plate number you typed is not the one in your vehicle photo. Please check it.');
-      }
-    }
+    const plate = findCode(typed.plateNumber, vehicleText);
+    const seen = platesIn(vehicleText);
+    if (plate.match === 'same') add('Vehicle', 'plate', 'pass', 'Plate number is in the photo', `${quote(typed.plateNumber)} was found in it.`);
+    else if (plate.match === 'close') add('Vehicle', 'plate', 'warn', 'Plate number is one character off', plate.seen ? `Rider typed ${quote(typed.plateNumber)}; the photo reads ${quote(plate.seen)}.` : `${quote(typed.plateNumber)} matches the photo only if look-alike characters are swapped (O and 0, I and 1, S and 5, B and 8).`);
+    else if (seen.length) add('Vehicle', 'plate', 'fail', 'Plate number does not match the photo', `Photo shows ${list(seen.map(quote))}, rider typed ${quote(typed.plateNumber)}.`, 'The plate number you typed is not the one in your vehicle photo. Please check it.');
+    else add('Vehicle', 'plate', 'warn', 'No plate number could be read in the photo', `Rider typed ${quote(typed.plateNumber)}.`, showPlate);
   }
 
   // ─── Other riders ─────────────────────────────────────
-  const plate = codeKey(typed.plateNumber);
-  const permitNo = codeKey(typed.permitNumber);
-  const idNo = reading?.id.id_number ? codeKey(reading.id.id_number) : '';
+  const plateKey = codeKey(typed.plateNumber);
+  const permitKey = codeKey(typed.permitNumber);
+  const idNumbers = idText ? idNumbersIn(idText) : [];
   const person = nameKey(typed.fullName);
   const mine = new Set(images.flatMap((i) => i.fingerprint ?? []));
-  let seen = 0;
+  let seenElsewhere = 0;
   for (const other of others) {
     const found: string[] = [];
-    if (plate.length >= 4 && codeKey(other.plateNumber) === plate) found.push('plate number');
-    if (permitNo.length >= 4 && codeKey(other.permitNumber) === permitNo) found.push('permit number');
-    if (idNo.length >= 6 && other.idNumber && codeKey(other.idNumber) === idNo) found.push('ID number');
+    if (plateKey.length >= 4 && codeKey(other.plateNumber) === plateKey) found.push('plate number');
+    if (permitKey.length >= 4 && codeKey(other.permitNumber) === permitKey) found.push('permit number');
+    if (other.idNumbers.some((n) => idNumbers.includes(n))) found.push('ID number');
     if (other.fingerprints.some((f) => mine.has(f))) found.push('photo file');
     if (found.length) {
-      seen++;
-      add('Other riders', `duplicate_${seen}`, 'fail', `Already used by another rider: ${other.riderName}`, `The same ${list(found)} ${found.length === 1 ? 'is' : 'are'} on ${other.riderName}'s account.`);
+      seenElsewhere++;
+      add('Other riders', `duplicate_${seenElsewhere}`, 'fail', `Already used by another rider: ${other.riderName}`, `The same ${list(found)} ${found.length === 1 ? 'is' : 'are'} on ${other.riderName}'s account.`);
       continue;
     }
     const otherBirth = parseDate(other.dateOfBirth);
     if (person && nameKey(other.fullName) === person && typedBirth && otherBirth && sameDate(typedBirth, otherBirth)) {
-      seen++;
-      add('Other riders', `duplicate_${seen}`, 'warn', `Same name and date of birth as another rider: ${other.riderName}`, 'This may be one person with two accounts.');
+      seenElsewhere++;
+      add('Other riders', `duplicate_${seenElsewhere}`, 'warn', `Same name and date of birth as another rider: ${other.riderName}`, 'This may be one person with two accounts.');
     }
   }
-  if (!seen) add('Other riders', 'duplicates', 'pass', 'Not seen on any other rider', 'No other rider has the same plate, permit, ID number or photo files.');
+  if (!seenElsewhere) add('Other riders', 'duplicates', 'pass', 'Not seen on any other rider', 'No other rider has the same plate, permit, ID number or photo files.');
 
   // ─── Verdict ──────────────────────────────────────────
   const fails = checks.filter((c) => c.result === 'fail').length;
@@ -393,9 +314,9 @@ export function buildReport(input: ReportInput): Report {
   let summary: string;
   if (fails) summary = `${plural(fails, 'problem', 'problems')} found${warns ? `, and ${plural(warns, 'more thing', 'more things')} to look at` : ''}.`;
   else if (warns) summary = `No clear problem, but ${plural(warns, 'thing needs', 'things need')} a look.`;
-  else if (documentsRead) summary = 'Everything matches. Compare the selfie with the ID photo, then decide.';
+  else if (documentsRead) summary = 'Everything typed was found on the documents. Compare the selfie with the ID photo, then decide.';
   else summary = 'The basic checks passed.';
-  if (!documentsRead) summary += ' The documents themselves were not read, so compare them with the typed details yourself.';
+  if (!documentsRead) summary += ' The photos themselves were not read, so compare them with the typed details yourself.';
 
   const messages = [...new Set(checks.filter((c) => c.result === 'fail' || c.result === 'warn').flatMap((c) => c.riderMessage ?? []))];
   const suggestedMessage = messages.length
@@ -403,22 +324,16 @@ export function buildReport(input: ReportInput): Report {
     : null;
 
   return {
-    version: 1,
+    version: 2,
     ranAt: input.now.toISOString(),
     verdict,
     summary,
     documentsRead,
     readerNote: documentsRead ? null : input.readerNote ?? null,
     checks,
-    read: reading
-      ? {
-          id: { kind: reading.id.kind_in_words, name: reading.id.full_name, dateOfBirth: isoToWords(reading.id.date_of_birth), number: reading.id.id_number, expiry: isoToWords(reading.id.expiry_date) },
-          permit: { kind: reading.permit.kind_in_words, name: reading.permit.full_name, number: reading.permit.number, expiry: isoToWords(reading.permit.expiry_date), classes: reading.permit.vehicle_classes },
-          vehicle: reading.vehicle ? { kind: reading.vehicle.kind, plate: reading.vehicle.plate_number, colour: reading.vehicle.colour } : null,
-        }
-      : null,
+    read: reading ? { id: idText ? snippet(idText, 700) : null, permit: permitText ? snippet(permitText, 700) : null, vehicle: vehicleText ? snippet(vehicleText, 300) : null } : null,
     suggestedMessage,
     fingerprints: Object.fromEntries(images.flatMap((i) => (i.fingerprint ? [[i.slot, i.fingerprint]] : []))),
-    idNumber: reading?.id.id_number ?? null,
+    idNumbers,
   };
 }

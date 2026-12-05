@@ -14,7 +14,7 @@ import { buildReport, type OtherRider, type Report } from './report';
  */
 
 export type { Report } from './report';
-export { readerConnected } from './reader';
+export { readerConnected, testReader } from './reader';
 
 const fullName = (u: { firstName: string | null; lastName: string | null }) => [u.firstName, u.lastName].filter(Boolean).join(' ');
 
@@ -38,7 +38,7 @@ async function otherRiders(riderProfileId: string): Promise<OtherRider[]> {
       dateOfBirth: r.dateOfBirth,
       plateNumber: r.plateNumber,
       permitNumber: r.permitNumber,
-      idNumber: earlier?.idNumber ?? null,
+      idNumbers: earlier?.idNumbers ?? [],
       fingerprints: Object.values(earlier?.fingerprints ?? {}),
     };
   });
@@ -82,7 +82,7 @@ async function check(riderProfileId: string): Promise<void> {
     others,
     now: new Date(),
   });
-  if (read.model && read.usage) report.reader = { model: read.model, ...read.usage };
+  if (read.units) report.units = read.units;
 
   // Saved only if the rider has not sent new documents meanwhile: a newer
   // submission queues its own check, and this result would describe the old one.

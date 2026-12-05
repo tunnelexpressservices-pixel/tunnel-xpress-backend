@@ -54,11 +54,10 @@ export const config = {
     senderId: process.env.TERMII_SENDER_ID || 'TunnelXpr',
   },
 
-  // Rider document checker. Without a key only the basic checks run
-  // (dates, duplicates, files); with one, the photos themselves are read.
-  documentCheck: {
-    apiKey: process.env.ANTHROPIC_API_KEY || '',
-    model: process.env.DOCUMENT_CHECK_MODEL || 'claude-opus-5-5',
+  // Rider document checker. Without a key only the basic checks run (dates,
+  // duplicates, files); with one, Google Cloud Vision reads the photos.
+  googleVision: {
+    apiKey: process.env.GOOGLE_VISION_API_KEY || '',
   },
 
   smtp: {

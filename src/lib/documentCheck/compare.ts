@@ -169,3 +169,103 @@ export function compareCodes(a: string, b: string): Match {
   }
   return 'different';
 }
+
+// ─── Finding typed details in the text read from a photo ─
+
+/** Which parts of a typed name appear in the text of a document. */
+export function findName(name: string, text: string): { found: string[]; missing: string[] } {
+  const words = nameParts(text);
+  const found: string[] = [];
+  const missing: string[] = [];
+  for (const part of nameParts(name)) (words.some((w) => w === part || nearlyEqual(w, part)) ? found : missing).push(part);
+  return { found, missing };
+}
+
+/** A date printed on a document. `short` means only two digits of the year were printed. */
+export interface PrintedDate extends Ymd {
+  short?: boolean;
+}
+
+// "03 NOV 1998", "3-Nov-1998"
+const DAY_MONTH_YEAR = /\b(\d{1,2})[-/. ]*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-/., ]*(\d{4})\b/g;
+// Two-digit years: passports print "03 NOV /NOV 98", some cards "03 NOV 98".
+const DAY_MONTH_SHORT_YEAR = /\b(\d{1,2})[-/. ]*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s*\/\s*[a-z]+)?[-/., ]*(\d{2})\b(?!\d)/g;
+
+/** Every date that can be read in the text, in the formats Nigerian documents print. */
+export function datesIn(text: string): PrintedDate[] {
+  const s = text.toLowerCase();
+  const out: PrintedDate[] = [];
+  const add = (d: Ymd | null, short?: boolean) => {
+    if (d && !out.some((o) => sameDate(o, d) && Boolean(o.short) === Boolean(short))) out.push(short ? { ...d, short } : d);
+  };
+  const century = (yy: number) => (yy > (new Date().getUTCFullYear() % 100) + 15 ? 1900 + yy : 2000 + yy);
+
+  for (const m of s.matchAll(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/g)) add(real(+m[1], +m[2], +m[3]));
+  for (const m of s.matchAll(/\b(\d{1,2})[-/. ](\d{1,2})[-/. ](\d{4})\b/g)) add(real(+m[3], +m[2], +m[1]));
+  for (const m of s.matchAll(DAY_MONTH_YEAR)) add(real(+m[3], MONTHS.indexOf(m[2]) + 1, +m[1]));
+  for (const m of s.matchAll(DAY_MONTH_SHORT_YEAR)) add(real(century(+m[3]), MONTHS.indexOf(m[2]) + 1, +m[1]), true);
+  return out;
+}
+
+/** Whether a typed date is among the dates printed on a document. */
+export const dateIsPrinted = (typed: Ymd, printed: PrintedDate[]) =>
+  printed.some((p) => p.d === typed.d && p.m === typed.m && (p.short ? p.y % 100 === typed.y % 100 : p.y === typed.y));
+
+/**
+ * Looks for a typed number (permit, plate) in the text of a photo.
+ * - same: it is there, ignoring spaces, dashes and line breaks.
+ * - close: it is there only if look-alike characters are swapped, or one
+ *   character of it differs (`seen` is what the photo shows).
+ * - different: it is not there.
+ */
+export function findCode(typed: string, text: string): { match: Match; seen?: string } {
+  const want = codeKey(typed);
+  if (!want) return { match: 'different' };
+  if (codeKey(text).includes(want)) return { match: 'same' };
+  if (looseKey(text).includes(looseKey(typed))) return { match: 'close' };
+
+  if (want.length >= 6) {
+    // Numbers are often split over two or three words ("EKY 554 AL"), so try runs of neighbouring words.
+    const words = text.split(/\s+/).map(codeKey).filter(Boolean);
+    for (let i = 0; i < words.length; i++) {
+      let run = '';
+      for (let j = i; j < Math.min(i + 4, words.length) && run.length < want.length; j++) {
+        run += words[j];
+        if (run.length !== want.length) continue;
+        let diff = 0;
+        for (let k = 0; k < want.length; k++) if (run[k] !== want[k]) diff++;
+        if (diff === 1) return { match: 'close', seen: run };
+      }
+    }
+  }
+  return { match: 'different' };
+}
+
+/** Number plates that can be read in a photo's text, e.g. "EKY 554 AL" → "EKY554AL". */
+export function platesIn(text: string): string[] {
+  const lines = text.split(/\n+/).map(codeKey).filter(Boolean);
+  const out = new Set<string>();
+  const plate = /^[A-Z]{2,3}\d{2,3}[A-Z]{2,3}$/;
+  lines.forEach((line, i) => {
+    if (plate.test(line)) out.add(line);
+    else if (i + 1 < lines.length && plate.test(line + lines[i + 1])) out.add(line + lines[i + 1]);
+  });
+  return [...out];
+}
+
+/**
+ * Identity numbers printed on a document: NIN (11 digits), passport number,
+ * driver's licence number and voter's number. Used to spot one document on two accounts.
+ */
+export function idNumbersIn(text: string): string[] {
+  const s = text.toUpperCase();
+  const out = new Set<string>();
+  for (const m of s.matchAll(/(?<![\dA-Z])(\d{11}|\d{4} \d{3} \d{4})(?![\dA-Z])/g)) {
+    const n = m[1].replace(/ /g, '');
+    if (!/^0[789]\d/.test(n)) out.add(n); // not a phone number
+  }
+  for (const m of s.matchAll(/(?<![\dA-Z])[A-Z]\d{8}(?![\dA-Z])/g)) out.add(m[0]);
+  for (const m of s.matchAll(/(?<![\dA-Z])[A-Z]{3}\d{5,6}[A-Z]{2}\d{1,2}(?![\dA-Z])/g)) out.add(m[0]);
+  for (const m of s.matchAll(/(?<![\dA-Z])[0-9A-F]{4} ?[0-9A-F]{4} ?[0-9A-F]{4} ?[0-9A-F]{4} ?[0-9A-F]{3}(?![\dA-Z])/g)) out.add(m[0].replace(/ /g, ''));
+  return [...out];
+}

@@ -23,7 +23,7 @@ import ratingRoutes from './routes/ratings';
 import bankRoutes from './routes/banks';
 import geocodeRoutes from './routes/geocode';
 import { verifyEmailTransport, sendEmail, lastEmailFailure } from './lib/email';
-import { readerConnected } from './lib/documentCheck';
+import { readerConnected, testReader } from './lib/documentCheck';
 
 const app = express();
 
@@ -94,9 +94,21 @@ app.get('/api/health/email', async (req, res) => {
   res.status(r.ok ? 200 : 503).json({ success: r.ok, ...r, lastFailure: lastEmailFailure, testSend });
 });
 
-// Whether the rider document checker can read photos (needs ANTHROPIC_API_KEY).
-app.get('/api/health/document-check', (_req, res) => {
-  res.json({ success: true, readerConnected: readerConnected(), model: config.documentCheck.model });
+// Whether the rider document checker can read photos (needs GOOGLE_VISION_API_KEY).
+// ?test=1 sends one blank image to Google Vision (at most once a minute) and
+// returns its answer: a key can be set and still be refused (API not enabled,
+// billing off, key restricted).
+let lastReaderTest = 0;
+app.get('/api/health/document-check', async (req, res) => {
+  let test: unknown;
+  if (req.query.test === '1') {
+    if (Date.now() - lastReaderTest < 60_000) test = { skipped: 'one test per minute' };
+    else {
+      lastReaderTest = Date.now();
+      test = await testReader();
+    }
+  }
+  res.json({ success: true, readerConnected: readerConnected(), test });
 });
 
 app.get('/api/health', (_req, res) => {
