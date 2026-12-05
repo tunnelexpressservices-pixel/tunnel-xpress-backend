@@ -288,6 +288,12 @@ model RiderVerification {
   submittedAt     DateTime  @default(now())
   reviewedAt      DateTime?
 
+  // Automatic document check (src/lib/documentCheck): what the photos show,
+  // compared with what the rider typed and with other riders' submissions.
+  checkReport  Json?
+  checkVerdict String? // CLEAR | REVIEW | PROBLEM
+  checkedAt    DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

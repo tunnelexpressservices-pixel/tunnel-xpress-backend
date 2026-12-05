@@ -4,6 +4,7 @@ import { config } from './config';
 import { initializeSocketIO } from './socket';
 import prisma from './lib/prisma';
 import { runDataFixes } from './lib/dataFixes';
+import { checkWaitingRiders } from './lib/documentCheck';
 
 const server = http.createServer(app);
 
@@ -25,6 +26,8 @@ async function main() {
     console.log('✓ Database connected');
     // Live-data clean-ups (idempotent; failures are logged, never fatal).
     runDataFixes();
+    // Document checks for riders still waiting, once the server has settled.
+    setTimeout(checkWaitingRiders, 30_000).unref();
 
     server.listen(config.port, () => {
       console.log(`✓ Server running on port ${config.port}`);

@@ -5,6 +5,7 @@ import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate, requireRole } from '../middleware/auth';
 import { emitDeliveryStatus, emitNotification, emitSupportMessage, isUserInRoom } from '../socket';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
+import { isChecking, queueDocumentCheck, queueUnchecked, readerConnected } from '../lib/documentCheck';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -380,6 +381,8 @@ router.get(
           offline,
           busy,
         },
+        // Whether the document checker can read the photos, or only runs its basic checks.
+        documentReader: readerConnected(),
         riders: riders.map((r) => ({
           id: r.id,
           name: fullName(r.user),
@@ -409,6 +412,14 @@ router.get(
                 permitUrl: r.verification.permitUrl,
                 plateNumber: r.verification.plateNumber,
                 vehiclePhotoUrl: r.verification.vehiclePhotoUrl,
+                rejectionReason: r.verification.rejectionReason,
+                // The automatic document check: null until it has run for this submission.
+                check: {
+                  running: isChecking(r.id),
+                  verdict: r.verification.checkedAt ? r.verification.checkVerdict : null,
+                  checkedAt: r.verification.checkedAt,
+                  report: r.verification.checkedAt ? r.verification.checkReport : null,
+                },
               }
             : null,
         })),
@@ -446,6 +457,59 @@ router.patch(
       body: 'Your rider account has been approved. Go online to start receiving deliveries!',
     });
     res.json({ success: true, data: { id: rider.id, verified: true } });
+  })
+);
+
+// Send the rider back to fix their documents, with the reason shown to them in the app.
+router.patch(
+  '/riders/:id/reject',
+  asyncHandler(async (req: Request, res: Response) => {
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 1500) : '';
+    if (!reason) throw new AppError('Tell the rider what to fix.', 400);
+    const rider = await prisma.riderProfile.findUnique({
+      where: { id: String(req.params.id) },
+      include: { verification: { select: { id: true } } },
+    });
+    if (!rider) throw new AppError('Rider not found', 404);
+    if (!rider.verification) throw new AppError("This rider hasn't submitted any documents.", 400);
+
+    await prisma.$transaction([
+      prisma.riderProfile.update({
+        where: { id: rider.id },
+        data: { isApproved: false, verificationStatus: 'REJECTED', availability: 'OFFLINE' },
+      }),
+      prisma.riderVerification.update({
+        where: { id: rider.verification.id },
+        data: { status: 'REJECTED', rejectionReason: reason, reviewedAt: new Date() },
+      }),
+    ]);
+    emitNotification(rider.userId, { type: 'RIDER', title: 'Verification Rejected', body: reason });
+    res.json({ success: true, data: { id: rider.id, verified: false } });
+  })
+);
+
+// Run the document check again for one rider. Returns at once; the result
+// appears on the rider (check.running turns false) when it is done.
+router.post(
+  '/riders/:id/document-check',
+  asyncHandler(async (req: Request, res: Response) => {
+    const rider = await prisma.riderProfile.findUnique({
+      where: { id: String(req.params.id) },
+      include: { verification: { select: { id: true } } },
+    });
+    if (!rider) throw new AppError('Rider not found', 404);
+    if (!rider.verification) throw new AppError("This rider hasn't submitted any documents.", 400);
+    queueDocumentCheck(rider.id);
+    res.status(202).json({ success: true, data: { started: true } });
+  })
+);
+
+// Check every rider whose documents were never checked (riders approved before the checker existed).
+router.post(
+  '/riders/document-checks',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const queued = await queueUnchecked();
+    res.status(202).json({ success: true, data: { queued } });
   })
 );
 

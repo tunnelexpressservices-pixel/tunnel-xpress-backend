@@ -23,6 +23,7 @@ import ratingRoutes from './routes/ratings';
 import bankRoutes from './routes/banks';
 import geocodeRoutes from './routes/geocode';
 import { verifyEmailTransport, sendEmail, lastEmailFailure } from './lib/email';
+import { readerConnected } from './lib/documentCheck';
 
 const app = express();
 
@@ -91,6 +92,11 @@ app.get('/api/health/email', async (req, res) => {
     }
   }
   res.status(r.ok ? 200 : 503).json({ success: r.ok, ...r, lastFailure: lastEmailFailure, testSend });
+});
+
+// Whether the rider document checker can read photos (needs ANTHROPIC_API_KEY).
+app.get('/api/health/document-check', (_req, res) => {
+  res.json({ success: true, readerConnected: readerConnected(), model: config.documentCheck.model });
 });
 
 app.get('/api/health', (_req, res) => {

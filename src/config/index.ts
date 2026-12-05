@@ -54,6 +54,13 @@ export const config = {
     senderId: process.env.TERMII_SENDER_ID || 'TunnelXpr',
   },
 
+  // Rider document checker. Without a key only the basic checks run
+  // (dates, duplicates, files); with one, the photos themselves are read.
+  documentCheck: {
+    apiKey: process.env.ANTHROPIC_API_KEY || '',
+    model: process.env.DOCUMENT_CHECK_MODEL || 'claude-opus-5-5',
+  },
+
   smtp: {
     host: process.env.SMTP_HOST || '',
     port: parseInt(process.env.SMTP_PORT || '587', 10),

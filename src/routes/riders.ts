@@ -9,6 +9,7 @@ import { config } from '../config';
 import { generateCode } from '../lib/generators';
 import { maybeRewardReferral } from '../lib/referralReward';
 import { submitRating } from '../lib/ratings';
+import { queueDocumentCheck } from '../lib/documentCheck';
 import { emitDeliveryStatus, emitNotification, notifyAdmins } from '../socket';
 
 const router = Router();
@@ -347,7 +348,8 @@ router.post(
     const verification = await prisma.riderVerification.upsert({
       where: { riderProfileId: profile.id },
       create: { riderProfileId: profile.id, status: 'PENDING', submittedAt: new Date(), ...body } as any,
-      update: { status: 'PENDING', rejectionReason: null, reviewedAt: null, submittedAt: new Date(), ...body } as any,
+      // A new submission makes the previous check result stale.
+      update: { status: 'PENDING', rejectionReason: null, reviewedAt: null, submittedAt: new Date(), checkVerdict: null, checkedAt: null, ...body } as any,
     });
 
     await prisma.riderProfile.update({
@@ -360,6 +362,9 @@ router.post(
         licenseNumber: (body.permitNumber as string) || profile.licenseNumber,
       },
     });
+
+    // Check the documents in the background; the admin sees the result on the rider's page.
+    queueDocumentCheck(profile.id);
 
     res.status(201).json({ success: true, data: { status: 'PENDING', verification } });
   })
