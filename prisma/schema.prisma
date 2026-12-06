@@ -316,6 +316,13 @@ model RiderVerification {
   checkVerdict String? // CLEAR | REVIEW | PROBLEM
   checkedAt    DateTime?
 
+  // Documents that are plainly wrong are sent back by the checker itself. This counts how many times
+  // in a row that has happened; after two, the next submission always goes to a person. A person's
+  // decision sets it back to 0.
+  autoSentBack   Int       @default(0)
+  // Set while the current "sent back" status was the checker's doing, not a person's.
+  autoSentBackAt DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

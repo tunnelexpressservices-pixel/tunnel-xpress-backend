@@ -52,6 +52,16 @@ export const config = {
     accountChangeHoldHours: 24,
   },
 
+  // Rider documents that are plainly wrong (not a camera photo, no face in the selfie, an ID that cannot
+  // be read at all, under 18, expired permit) are sent back to the rider by the checker itself, so they
+  // never reach the review list. DOCUMENT_AUTO_SEND_BACK=off leaves every submission to a person.
+  documentCheck: {
+    autoSendBack: process.env.DOCUMENT_AUTO_SEND_BACK !== 'off',
+    // After this many automatic send-backs in a row, the next submission goes to a person whatever it
+    // looks like, so a rider is never stuck behind a checker that is wrong about them.
+    autoSendBackLimit: 2,
+  },
+
   // The company's cut of each delivery fee, in percent; the rider keeps the rest. It applies to deliveries
   // completed from now on: what a rider earned on an earlier delivery is recorded and never recalculated.
   commissionPercent: wholeNumber('COMMISSION_PERCENT', 10, 0, 50),

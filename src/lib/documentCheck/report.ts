@@ -14,7 +14,7 @@ import type { Reading } from './reader';
  */
 
 /** Raised when the checks change, so riders still waiting are checked again. */
-export const REPORT_VERSION = 5;
+export const REPORT_VERSION = 6;
 
 export type Result = 'pass' | 'warn' | 'fail' | 'info';
 export type Group = 'Photos' | 'Identity' | 'Selfie' | 'Permit' | 'Vehicle' | 'Other riders';
@@ -28,6 +28,13 @@ export interface Check {
   detail: string;
   /** What to tell the rider so they can fix it. Absent when the rider should not be told (e.g. duplicates). */
   riderMessage?: string;
+  /**
+   * So plainly wrong that nobody needs to look at it: the photo is not a photo, not from the camera,
+   * shows no face, cannot be read at all, or the rider's own typed dates rule them out. Documents with
+   * one of these are sent back to the rider without waiting for a reviewer (see index.ts). Anything that
+   * depends on judging a likeness or on reading a word exactly is never marked.
+   */
+  clear?: true;
 }
 
 export interface OtherRider {
@@ -74,6 +81,8 @@ export interface Report {
   facesError: string | null;
   /** A ready-to-send message for the rider, built from the problems they can fix. */
   suggestedMessage: string | null;
+  /** The plainly wrong things only: what an automatic send-back tells the rider. Null when there are none. */
+  sendBack: { message: string; checks: string[] } | null;
   /** Kept so later submissions can be compared with this one. */
   fingerprints: Partial<Record<Slot, string>>;
   idNumbers: string[];
@@ -129,8 +138,8 @@ export function buildReport(input: ReportInput): Report {
   const { typed, account, images, reading, faces, others } = input;
   const now = today(input.now);
   const checks: Check[] = [];
-  const add = (group: Group, id: string, result: Result, title: string, detail: string, riderMessage?: string) =>
-    checks.push({ id, group, title, result, detail, ...(riderMessage ? { riderMessage } : {}) });
+  const add = (group: Group, id: string, result: Result, title: string, detail: string, riderMessage?: string, clear = false) =>
+    checks.push({ id, group, title, result, detail, ...(riderMessage ? { riderMessage } : {}), ...(clear ? { clear: true as const } : {}) });
   const sent = (slot: Slot) => images.find((i) => i.slot === slot);
   /** The text read from a photo; undefined when that photo was not read. */
   const textOf = (slot: Slot) => reading?.text[slot];
@@ -151,13 +160,17 @@ export function buildReport(input: ReportInput): Report {
     const name = SLOT_NAMES[image.slot];
     if (image.problem === 'missing') {
       broken++;
-      add('Photos', `file_${image.slot}`, 'fail', `${name} cannot be opened`, 'The file is missing or broken, so it could not be checked.', `Your ${inSentence(name)} did not upload properly. Please send it again.`);
+      add('Photos', `file_${image.slot}`, 'fail', `${name} cannot be opened`, 'The file is missing or broken, so it could not be checked.', `Your ${inSentence(name)} did not upload properly. Please send it again.`, true);
+    } else if (image.problem === 'unavailable') {
+      // Our storage did not hand the file over this time. Nothing the rider did, so nothing is sent back.
+      broken++;
+      add('Photos', `file_${image.slot}`, 'warn', `${name} could not be opened just now`, 'Our storage did not hand the file over, so it was not checked. Run the check again, and look at the photo yourself.');
     } else if (image.problem === 'not_ours') {
       broken++;
-      add('Photos', `file_${image.slot}`, 'fail', `${name} was not uploaded through the app`, 'Its address points outside our storage, so it was not opened. This does not happen in normal use.');
+      add('Photos', `file_${image.slot}`, 'fail', `${name} was not uploaded through the app`, 'Its address points outside our storage, so it was not opened. This does not happen in normal use.', 'One of your photos did not come through the app. Please send your documents again from the app.', true);
     } else if (image.problem === 'not_an_image') {
       broken++;
-      add('Photos', `file_${image.slot}`, 'fail', `${name} is not a photo`, 'The file is not a JPEG, PNG or WebP image.', `Your ${inSentence(name)} is not a photo. Please send a photo.`);
+      add('Photos', `file_${image.slot}`, 'fail', `${name} is not a photo`, 'The file is not a JPEG, PNG or WebP image.', `Your ${inSentence(name)} is not a photo. Please send a photo.`, true);
     }
   }
   if (!broken) add('Photos', 'files', 'pass', 'All photos open', `${plural(images.length, 'photo', 'photos')} received.`);
@@ -171,7 +184,7 @@ export function buildReport(input: ReportInput): Report {
     const names = list(slots.map((s) => inSentence(SLOT_NAMES[s])));
     const licenceAsBoth = slots.length === 2 && slots.includes('idFront') && slots.includes('permit') && ID_KINDS[typed.idType] === 'drivers_licence';
     if (licenceAsBoth) add('Photos', 'same_photo', 'info', 'Same photo used for the ID and the permit', "That is fine here: the rider's driver's licence is both.");
-    else add('Photos', 'same_photo', 'fail', 'Same photo used twice', `The ${names} are the exact same file.`, `You sent the same photo for your ${names}. Please send a separate photo for each.`);
+    else add('Photos', 'same_photo', 'fail', 'Same photo used twice', `The ${names} are the exact same file.`, `You sent the same photo for your ${names}. Please send a separate photo for each.`, true);
   }
 
   // Where each photo came from, as far as the file says. The vehicle photo is left out: it proves nothing about the rider.
@@ -192,7 +205,7 @@ export function buildReport(input: ReportInput): Report {
     const long = Math.max(source.width ?? 0, source.height ?? 0);
     const short = Math.min(source.width ?? 0, source.height ?? 0);
     if (source.software && EDITORS.test(source.software)) {
-      add('Photos', `source_${slot}`, 'warn', `${name} was saved by an editing program`, `The file names ${quote(source.software)}. That does not prove anything was changed, but a photo for verification should come straight from the camera.`, retake([slot]));
+      add('Photos', `source_${slot}`, 'fail', `${name} was saved by an editing program`, `The file names ${quote(source.software)}. That does not prove anything was changed, but a photo for verification must come straight from the camera.`, retake([slot]), true);
     } else if (source.kind === 'png' || source.kind === 'gif') {
       notCamera.push(slot);
     } else if (!source.camera && short > 0 && long / short >= 1.95) {
@@ -204,7 +217,7 @@ export function buildReport(input: ReportInput): Report {
     }
   }
   if (notCamera.length) {
-    add('Photos', 'source_not_camera', 'warn', `${cap(named(notCamera))} ${notCamera.length === 1 ? 'is not a camera photo' : 'are not camera photos'}`, 'Phone cameras do not save photos in this file format. Screenshots and pictures saved from an editing app are stored this way.', retake(notCamera));
+    add('Photos', 'source_not_camera', 'fail', `${cap(named(notCamera))} ${notCamera.length === 1 ? 'is not a camera photo' : 'are not camera photos'}`, 'Phone cameras do not save photos in this file format. Screenshots and pictures saved from an editing or picture-making app are stored this way.', retake(notCamera), true);
   }
   if (screenshots.length) {
     add('Photos', 'source_screenshot', 'warn', `${cap(named(screenshots))} ${screenshots.length === 1 ? 'looks like a screenshot' : 'look like screenshots'}`, `${screenshots.length === 1 ? 'It has' : 'They have'} the tall shape of a phone screen and ${screenshots.length === 1 ? 'carries' : 'carry'} no camera details.`, retake(screenshots));
@@ -225,7 +238,7 @@ export function buildReport(input: ReportInput): Report {
   const idText = textOf('idFront') === undefined ? undefined : [textOf('idFront'), textOf('idBack')].filter(Boolean).join('\n');
   if (idText !== undefined) {
     if (unreadable(idText)) {
-      add('Identity', 'id_read', 'fail', 'ID cannot be read', 'Almost no text was found in the photo. It may be blurry, too dark, or not an ID.', 'Your ID photo cannot be read. Please take a clear, well-lit photo of it.');
+      add('Identity', 'id_read', 'fail', 'ID cannot be read', 'Almost no text was found in the photo. It may be blurry, too dark, or not an ID.', 'Your ID photo cannot be read. Please take a clear, well-lit photo of it.', true);
     } else {
       const want = ID_KINDS[typed.idType];
       const kinds = kindsIn(idText);
@@ -262,7 +275,7 @@ export function buildReport(input: ReportInput): Report {
     add('Identity', 'age', 'warn', 'Date of birth typed is not a real date', `Rider typed ${quote(typed.dateOfBirth)}.`, 'Please enter your date of birth as DD/MM/YYYY.');
   } else {
     const age = ageOn(typedBirth, now);
-    if (age < 18) add('Identity', 'age', 'fail', 'Rider is under 18', `Born ${formatDate(typedBirth)}: ${age} years old.`);
+    if (age < 18) add('Identity', 'age', 'fail', 'Rider is under 18', `Born ${formatDate(typedBirth)}: ${age} years old.`, 'You must be 18 or older to deliver with Tunnel Express. If your date of birth was typed wrongly, please correct it.', true);
     else if (age > 80) add('Identity', 'age', 'warn', 'Date of birth looks wrong', `Born ${formatDate(typedBirth)}: ${age} years old.`);
     else add('Identity', 'age', 'pass', 'Rider is 18 or older', `${age} years old.`);
   }
@@ -286,10 +299,17 @@ export function buildReport(input: ReportInput): Report {
     const retake = 'Your selfie must be a photo of your own face, taken now, with nothing covering it. Please take it again.';
     const text = selfieText ?? '';
     if (kindsIn(text).length || lettersAndDigits(text) >= 80) {
-      add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(text, 80))}.`, retake);
+      // Plain only when it reads as an identity document: its wording, and enough text to be one. A lot of
+      // other text may be a sign or a poster behind the rider, which a person should look at.
+      const isDocument = kindsIn(text).length > 0 && lettersAndDigits(text) >= 40;
+      add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(text, 80))}.`, retake, isDocument);
     } else if (counted?.faces === 0) {
-      // A warning, not a failure: a dark or badly angled selfie can hide a face from the detector.
-      add('Selfie', 'selfie', 'warn', 'No face found in the selfie', `${counted.by} found no face in it. It may not show a face, or the face is covered or too dark.`, retake);
+      // Plain only when the checker itself looked and the rider's phone did not see a face either. A dark
+      // or badly angled selfie can hide a face from one detector, so one voice alone is only a warning.
+      const phoneSawOne = (reading?.selfieFaces ?? 0) > 0;
+      const sure = faces?.selfie?.count === 0 && !phoneSawOne;
+      const who = phoneSawOne ? "The checker found no face in it, though the rider's phone counted one" : `${counted.by} found no face in it`;
+      add('Selfie', 'selfie', sure ? 'fail' : 'warn', 'No face found in the selfie', `${who}. It may not show a face, or the face is covered or too dark.`, retake, sure);
     } else if (counted && counted.faces > 1) {
       add('Selfie', 'selfie', 'warn', 'Selfie shows more than one face', `${counted.faces} faces were found. It is not clear which is the rider.`, 'Your selfie must show only you. Please take it again.');
     } else if (counted) {
@@ -349,7 +369,7 @@ export function buildReport(input: ReportInput): Report {
   const permitText = textOf('permit');
   if (permitText !== undefined) {
     if (unreadable(permitText)) {
-      add('Permit', 'permit_read', 'fail', 'Permit cannot be read', 'Almost no text was found in the photo. It may be blurry, too dark, or not a permit.', 'Your permit photo cannot be read. Please take a clear, well-lit photo of it.');
+      add('Permit', 'permit_read', 'fail', 'Permit cannot be read', 'Almost no text was found in the photo. It may be blurry, too dark, or not a permit.', 'Your permit photo cannot be read. Please take a clear, well-lit photo of it.', true);
     } else {
       const kinds = kindsIn(permitText);
       if (kinds.includes('drivers_licence')) add('Permit', 'permit_type', 'pass', "Permit reads as a driver's licence", 'The usual licence wording was found on it.');
@@ -375,7 +395,7 @@ export function buildReport(input: ReportInput): Report {
 
   if (typedExpiry) {
     const days = daysBetween(now, typedExpiry);
-    if (days < 0) add('Permit', 'permit_valid', 'fail', 'Permit has expired', `It expired on ${formatDate(typedExpiry)}.`, 'Your permit has expired. Please renew it and send the new one.');
+    if (days < 0) add('Permit', 'permit_valid', 'fail', 'Permit has expired', `It expired on ${formatDate(typedExpiry)}.`, 'Your permit has expired. Please renew it and send the new one.', true);
     else if (days <= 30) add('Permit', 'permit_valid', 'warn', 'Permit expires soon', `It expires on ${formatDate(typedExpiry)}, in ${plural(days, 'day', 'days')}.`);
     else add('Permit', 'permit_valid', 'pass', 'Permit is in date', `Valid until ${formatDate(typedExpiry)}.`);
   }
@@ -437,6 +457,14 @@ export function buildReport(input: ReportInput): Report {
     ? `We could not approve your documents yet. Please fix the following and send them again:\n${messages.map((m) => `• ${m}`).join('\n')}`
     : null;
 
+  // What an automatic send-back says: only the plainly wrong things, so the rider is never told to fix
+  // something the checker is unsure of.
+  const plain = checks.filter((c) => c.clear);
+  const plainMessages = [...new Set(plain.flatMap((c) => c.riderMessage ?? []))];
+  const sendBack = plain.length
+    ? { message: `We could not accept your documents. Please fix the following and send them again:\n${plainMessages.map((m) => `• ${m}`).join('\n')}`, checks: plain.map((c) => c.id) }
+    : null;
+
   return {
     version: REPORT_VERSION,
     ranAt: input.now.toISOString(),
@@ -449,6 +477,7 @@ export function buildReport(input: ReportInput): Report {
     faces,
     facesError: input.facesError ?? null,
     suggestedMessage,
+    sendBack,
     fingerprints: Object.fromEntries(images.flatMap((i) => (i.fingerprint ? [[i.slot, i.fingerprint]] : []))),
     idNumbers,
   };

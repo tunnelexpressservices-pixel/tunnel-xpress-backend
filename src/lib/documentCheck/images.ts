@@ -37,8 +37,12 @@ export interface PhotoSource {
 
 export interface LoadedImage {
   slot: Slot;
-  /** Why the photo could not be used, in words the reviewer can act on. */
-  problem?: 'missing' | 'not_ours' | 'not_an_image';
+  /**
+   * Why the photo could not be used. `missing`: storage says plainly there is no such file.
+   * `unavailable`: it could not be fetched this time (storage did not answer, or the file is too
+   * large), which says nothing about the rider.
+   */
+  problem?: 'missing' | 'unavailable' | 'not_ours' | 'not_an_image';
   /** SHA-256 of the file as uploaded: the same file always gives the same value. */
   fingerprint?: string;
   source?: PhotoSource;
@@ -124,16 +128,28 @@ async function sourceOf(buf: Buffer, kind: Kind): Promise<PhotoSource> {
   return source;
 }
 
-async function download(url: string): Promise<Buffer | null> {
+/** The file, or why there is none: 'missing' only when storage says so plainly, 'unavailable' for anything else. */
+type Fetched = Buffer | 'missing' | 'unavailable';
+
+async function download(url: string): Promise<Fetched> {
   try {
     // No redirects: the address was checked, and a redirect could lead anywhere.
     const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(20_000) });
-    if (!res.ok) return null;
-    if (Number(res.headers.get('content-length') || 0) > MAX_DOWNLOAD) return null;
+    if (res.status === 404 || res.status === 410) return 'missing';
+    if (!res.ok) return 'unavailable';
+    if (Number(res.headers.get('content-length') || 0) > MAX_DOWNLOAD) return 'unavailable';
     const buf = Buffer.from(await res.arrayBuffer());
-    return buf.length <= MAX_DOWNLOAD ? buf : null;
+    return buf.length <= MAX_DOWNLOAD ? buf : 'unavailable';
   } catch {
-    return null;
+    return 'unavailable';
+  }
+}
+
+async function readLocal(file: string): Promise<Fetched> {
+  try {
+    return await fs.readFile(file);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable';
   }
 }
 
@@ -163,8 +179,8 @@ export async function loadImage(slot: Slot, url: string, keepBytes = false): Pro
   const where = locate(url);
   if (!where) return { slot, problem: 'not_ours' };
 
-  const file = where.kind === 'local' ? await fs.readFile(where.file).catch(() => null) : await download(where.url.href);
-  if (!file) return { slot, problem: 'missing' };
+  const file = where.kind === 'local' ? await readLocal(where.file) : await download(where.url.href);
+  if (typeof file === 'string') return { slot, problem: file };
 
   const fingerprint = crypto.createHash('sha256').update(file).digest('hex');
   const kind = kindOf(file);

@@ -1,5 +1,7 @@
 import type { Prisma } from '@prisma/client';
+import { config } from '../../config';
 import prisma from '../prisma';
+import { emitNotification, notifyAdmins } from '../../socket';
 import { findFaces, type FaceFindings, type FaceJob } from './faceCheck';
 import { loadImage, type Slot } from './images';
 import { NO_READING_NOTE, readingFromApp } from './reader';
@@ -11,8 +13,14 @@ import { buildReport, REPORT_VERSION, type OtherRider, type Report } from './rep
  * When a rider sends their verification, what their phone read from the photos
  * is compared with what they typed and with other riders' submissions, the
  * selfie is compared with the portrait on the documents, and a report is saved
- * for the admin. The checker only advises: approving or
- * sending the rider back stays a human decision.
+ * for the admin.
+ *
+ * The checker advises: approving a rider is always a person's decision, and so
+ * is sending back anything that needs judgement (a face that may not match, a
+ * name read differently). The one thing it does alone is send back documents
+ * that are plainly wrong (report.ts marks those checks `clear`), straight after
+ * the rider submits them, so they never sit in the review list. It does that at
+ * most twice in a row for a rider; the next submission goes to a person.
  */
 
 export type { Report } from './report';
@@ -48,12 +56,46 @@ async function otherRiders(riderProfileId: string): Promise<OtherRider[]> {
 /** The photos that show a face: the files are kept long enough to compare them. */
 const FACE_PHOTOS: Slot[] = ['selfie', 'idFront', 'permit'];
 
-async function check(riderProfileId: string): Promise<void> {
+/**
+ * Sends plainly wrong documents back to the rider. Only for documents the rider has just sent
+ * (`fresh`): a check that is run again later, by a reviewer or after an update, never changes a
+ * rider's status.
+ */
+async function sendBackIfPlain(v: { id: string; riderProfileId: string; submittedAt: Date; status: string; autoSentBack: number }, report: Report, rider: { userId: string; name: string }): Promise<boolean> {
+  const { autoSendBack, autoSendBackLimit } = config.documentCheck;
+  if (!autoSendBack || !report.sendBack || v.status !== 'PENDING' || v.autoSentBack >= autoSendBackLimit) return false;
+
+  const now = new Date();
+  // Only if nothing changed meanwhile: a reviewer's decision, or newer documents, win.
+  const moved = await prisma.riderVerification.updateMany({
+    where: { id: v.id, submittedAt: v.submittedAt, status: 'PENDING' },
+    data: { status: 'REJECTED', rejectionReason: report.sendBack.message, reviewedAt: now, autoSentBack: { increment: 1 }, autoSentBackAt: now },
+  });
+  if (moved.count !== 1) return false;
+  await prisma.riderProfile.updateMany({
+    where: { id: v.riderProfileId, verification: { is: { id: v.id, submittedAt: v.submittedAt, status: 'REJECTED' } } },
+    data: { verificationStatus: 'REJECTED', isApproved: false, availability: 'OFFLINE' },
+  });
+
+  const time = v.autoSentBack + 1;
+  const problems = report.checks.filter((c) => c.clear).map((c) => c.title);
+  await emitNotification(rider.userId, { type: 'RIDER', title: 'Please fix your documents', body: report.sendBack.message });
+  await notifyAdmins({
+    type: 'RIDER',
+    title: 'Documents sent back automatically',
+    body: `${rider.name}'s documents were sent back without review (${time} of ${autoSendBackLimit}): ${problems.join('; ')}. ${time >= autoSendBackLimit ? 'Their next submission will come to you whatever it looks like.' : 'After one more, their next submission will come to you.'}`,
+    data: { riderProfileId: v.riderProfileId },
+  });
+  return true;
+}
+
+async function check(riderProfileId: string, fresh: boolean): Promise<void> {
   const v = await prisma.riderVerification.findUnique({
     where: { riderProfileId },
     include: {
       riderProfile: {
         select: {
+          userId: true,
           user: { select: { firstName: true, lastName: true } },
           payoutAccount: { select: { accountName: true } },
         },
@@ -107,16 +149,24 @@ async function check(riderProfileId: string): Promise<void> {
   // step ever brought the server down, this rider would not be checked again on every restart.
   if (job.selfie || job.idFront) await save(build(null, 'the comparison did not finish'));
   const { findings, error } = await findFaces(job);
-  await save(build(findings, error));
+  const report = build(findings, error);
+  await save(report);
+  if (fresh) await sendBackIfPlain(v, report, { userId: v.riderProfile.userId, name: fullName(v.riderProfile.user) || v.fullName });
 }
 
 // One check at a time, in the order they were asked for.
 const waiting = new Set<string>();
+// Riders whose waiting check is for documents they have just sent.
+const justSent = new Set<string>();
 let running: string | null = null;
 let line: Promise<void> = Promise.resolve();
 
-/** Queues a check for this rider and returns straight away. */
-export function queueDocumentCheck(riderProfileId: string): void {
+/**
+ * Queues a check for this rider and returns straight away. `fresh` says the rider has just sent
+ * these documents; only then may plainly wrong ones be sent back automatically.
+ */
+export function queueDocumentCheck(riderProfileId: string, { fresh = false }: { fresh?: boolean } = {}): void {
+  if (fresh) justSent.add(riderProfileId);
   if (waiting.has(riderProfileId)) return;
   waiting.add(riderProfileId);
   line = line
@@ -124,7 +174,7 @@ export function queueDocumentCheck(riderProfileId: string): void {
       // Released before the work starts, so documents sent during the check queue a fresh one.
       waiting.delete(riderProfileId);
       running = riderProfileId;
-      return check(riderProfileId);
+      return check(riderProfileId, justSent.delete(riderProfileId));
     })
     .catch((err) => console.error('[document-check] failed:', err instanceof Error ? err.message : err))
     .finally(() => {

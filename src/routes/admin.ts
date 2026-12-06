@@ -410,6 +410,9 @@ router.get(
                 plateNumber: r.verification.plateNumber,
                 vehiclePhotoUrl: r.verification.vehiclePhotoUrl,
                 rejectionReason: r.verification.rejectionReason,
+                // Set when the documents were sent back by the checker itself, not by a person.
+                autoSentBackAt: r.verification.autoSentBackAt,
+                autoSentBack: r.verification.autoSentBack,
                 // The automatic document check: null until it has run for this submission.
                 check: {
                   running: isChecking(r.id),
@@ -445,7 +448,7 @@ router.patch(
       }),
       prisma.riderVerification.update({
         where: { id: rider.verification.id },
-        data: { status: 'APPROVED', reviewedAt: new Date() },
+        data: { status: 'APPROVED', reviewedAt: new Date(), autoSentBack: 0, autoSentBackAt: null },
       }),
     ]);
     emitNotification(rider.userId, {
@@ -477,7 +480,7 @@ router.patch(
       }),
       prisma.riderVerification.update({
         where: { id: rider.verification.id },
-        data: { status: 'REJECTED', rejectionReason: reason, reviewedAt: new Date() },
+        data: { status: 'REJECTED', rejectionReason: reason, reviewedAt: new Date(), autoSentBack: 0, autoSentBackAt: null },
       }),
     ]);
     emitNotification(rider.userId, { type: 'RIDER', title: 'Verification Rejected', body: reason });

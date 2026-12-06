@@ -333,6 +333,16 @@ router.post(
 
 // ─── KYC VERIFICATION ───────────────────────────────────
 
+/**
+ * A rider's verification as their own app gets it. The document check's report stays on the server:
+ * it names other riders (duplicates) and shows how the checker decides.
+ */
+function forRiderApp<T extends Record<string, unknown>>(verification: T | null) {
+  if (!verification) return null;
+  const { checkReport, checkVerdict, checkedAt, photoReadings, autoSentBack, autoSentBackAt, ...own } = verification;
+  return own;
+}
+
 // Current rider's verification status + submitted bundle (if any).
 router.get(
   '/verification',
@@ -346,7 +356,7 @@ router.get(
 
     res.json({
       success: true,
-      data: { status: profile.verificationStatus, verification },
+      data: { status: profile.verificationStatus, verification: forRiderApp(verification) },
     });
   })
 );
@@ -367,7 +377,7 @@ router.post(
       where: { riderProfileId: profile.id },
       create: { riderProfileId: profile.id, status: 'PENDING', submittedAt: new Date(), ...body, photoReadings: readings } as any,
       // A new submission makes the previous check result stale.
-      update: { status: 'PENDING', rejectionReason: null, reviewedAt: null, submittedAt: new Date(), checkVerdict: null, checkedAt: null, ...body, photoReadings: readings } as any,
+      update: { status: 'PENDING', rejectionReason: null, reviewedAt: null, submittedAt: new Date(), checkVerdict: null, checkedAt: null, autoSentBackAt: null, ...body, photoReadings: readings } as any,
     });
 
     await prisma.riderProfile.update({
@@ -381,10 +391,11 @@ router.post(
       },
     });
 
-    // Check the documents in the background; the admin sees the result on the rider's page.
-    queueDocumentCheck(profile.id);
+    // Check the documents in the background; the admin sees the result on the rider's page. Plainly
+    // wrong documents are sent straight back to the rider instead (lib/documentCheck).
+    queueDocumentCheck(profile.id, { fresh: true });
 
-    res.status(201).json({ success: true, data: { status: 'PENDING', verification } });
+    res.status(201).json({ success: true, data: { status: 'PENDING', verification: forRiderApp(verification) } });
   })
 );
 
@@ -411,6 +422,9 @@ router.post(
         status: approved ? 'APPROVED' : 'REJECTED',
         rejectionReason: approved ? null : reason || 'Your data are not consistent with data on ID, please review and re-upload.',
         reviewedAt: new Date(),
+        // A person has decided: the count of automatic send-backs starts again.
+        autoSentBack: 0,
+        autoSentBackAt: null,
       },
     });
 
@@ -428,7 +442,7 @@ router.post(
         : updated.rejectionReason || 'Your verification was rejected. Please review and re-upload.',
     });
 
-    res.json({ success: true, data: { status: updated.status, verification: updated } });
+    res.json({ success: true, data: { status: updated.status, verification: isAdmin ? updated : forRiderApp(updated) } });
   })
 );
 
