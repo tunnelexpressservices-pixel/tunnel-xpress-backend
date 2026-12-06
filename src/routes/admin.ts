@@ -7,7 +7,7 @@ import { emitDeliveryStatus, emitNotification, emitSupportMessage, isUserInRoom 
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentCheck';
 import { config } from '../config';
-import { riderShareFor, riderShareOf } from '../lib/commission';
+import { earlierShareOf, riderShareFor } from '../lib/commission';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -580,14 +580,15 @@ router.get(
   '/revenue',
   asyncHandler(async (_req: Request, res: Response) => {
     // The split of each order is what was recorded for the rider when it was delivered, so orders from
-    // before a commission change keep the split they really had.
+    // before a commission change keep the split they really had. The few delivered orders with nothing
+    // recorded (from before earnings were recorded) are counted at the rate of that time.
     const [agg, recordedShare, unrecorded, recentDelivered, pendingEarnings, list] = await Promise.all([
       prisma.delivery.aggregate({ where: { status: 'DELIVERED' }, _sum: { totalFee: true } }),
       prisma.riderEarning.aggregate({ where: { delivery: { status: 'DELIVERED' } }, _sum: { amount: true } }),
-      prisma.delivery.aggregate({ where: { status: 'DELIVERED', riderEarning: { is: null } }, _sum: { totalFee: true } }),
+      prisma.delivery.findMany({ where: { status: 'DELIVERED', riderEarning: { is: null } }, select: { totalFee: true } }),
       prisma.delivery.findMany({
         where: { status: 'DELIVERED', deliveredAt: { gte: SIXTY_DAYS_AGO() } },
-        select: { deliveredAt: true, totalFee: true, riderEarning: { select: { amount: true } } },
+        select: { deliveredAt: true, totalFee: true, status: true, riderEarning: { select: { amount: true } } },
       }),
       prisma.riderEarning.aggregate({ where: { status: 'PENDING' }, _sum: { amount: true } }),
       prisma.delivery.findMany({
@@ -603,7 +604,7 @@ router.get(
     ]);
 
     const totalRevenue = agg._sum.totalFee || 0;
-    const riderShare = Math.round((recordedShare._sum.amount || 0) + riderShareOf(unrecorded._sum.totalFee));
+    const riderShare = Math.round((recordedShare._sum.amount || 0) + unrecorded.reduce((t, d) => t + earlierShareOf(d.totalFee), 0));
     const platformFees = Math.round(totalRevenue - riderShare);
     const revRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: d.totalFee || 0 }));
     const feeRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: (d.totalFee || 0) - riderShareFor(d) }));
