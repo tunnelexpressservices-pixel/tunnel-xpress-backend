@@ -7,7 +7,8 @@ import { authenticate } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { initPaymentSchema, verifyPaymentSchema } from '../schemas';
 import { config } from '../config';
-import { emitToRiders, notifyRidersOfNewDelivery } from '../socket';
+import { applyTransferStatus } from '../lib/withdrawals';
+import { emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 
 const router = Router();
 
@@ -446,33 +447,71 @@ router.patch(
 // It should be mounted separately in the main app
 
 export async function handlePaystackWebhook(req: Request, res: Response) {
-  // Verify webhook signature
-  const hash = crypto
-    .createHmac('sha512', config.paystack.secretKey)
-    .update(JSON.stringify(req.body))
-    .digest('hex');
-
-  if (hash !== req.headers['x-paystack-signature']) {
+  // Paystack signs the exact bytes it sent, so the signature is checked over the raw body.
+  // (This route gets the body as a Buffer; hashing a re-serialised copy never matched, which
+  // meant every webhook used to be turned away.)
+  const raw: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}));
+  const expected = crypto.createHmac('sha512', config.paystack.secretKey).update(raw).digest('hex');
+  const given = String(req.headers['x-paystack-signature'] || '');
+  const genuine =
+    !!config.paystack.secretKey && given.length === expected.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  if (!genuine) {
     return res.status(401).send('Invalid signature');
   }
 
-  const event = req.body;
+  let event: any;
+  try {
+    event = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return res.status(400).send('Invalid body');
+  }
 
-  if (event.event === 'charge.success') {
-    const reference = event.data.reference;
-    const payment = await prisma.payment.findUnique({
-      where: { paystackRef: reference },
-    });
+  // A rider's withdrawal reached its end: paid, failed, or sent back by the bank.
+  if (event?.event === 'transfer.success' || event?.event === 'transfer.failed' || event?.event === 'transfer.reversed') {
+    const reference = event.data?.reference;
+    try {
+      if (typeof reference === 'string' && reference) {
+        const status = event.event === 'transfer.success' ? 'success' : event.event === 'transfer.reversed' ? 'reversed' : 'failed';
+        await applyTransferStatus(reference, status, event.data?.gateway_response || event.data?.reason || null);
+      }
+    } catch (e) {
+      // Paystack sends the message again after a failure, and the checker asks Paystack anyway.
+      console.error('[webhook] could not apply', event.event, reference, '-', (e as Error).message);
+      return res.sendStatus(500);
+    }
+    return res.sendStatus(200);
+  }
 
-    if (payment && payment.status !== 'SUCCESS') {
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: { status: 'SUCCESS' },
-      });
-
-      // Same as /verify: paid orders go straight to the rider pool. Transfers
-      // often confirm here after the customer has closed the app.
-      await releaseToRiders(payment.deliveryId);
+  if (event?.event === 'charge.success' && event.data?.reference) {
+    const reference = String(event.data.reference);
+    try {
+      const payment = await prisma.payment.findUnique({ where: { paystackRef: reference } });
+      if (payment) {
+        // Only a payment that is still waiting is moved on, and only once. A repeat of this message, or
+        // one that arrives after the app confirmed the payment or after a refund, changes nothing.
+        const confirmed = await prisma.payment.updateMany({ where: { id: payment.id, status: 'PENDING' }, data: { status: 'SUCCESS' } });
+        if (confirmed.count === 1) {
+          const delivery = await prisma.delivery.findUnique({ where: { id: payment.deliveryId }, select: { status: true, orderTag: true } });
+          if (delivery?.status === 'PENDING_PAYMENT') {
+            // Same as /verify: paid orders go straight to the rider pool. Transfers
+            // often confirm here after the customer has closed the app.
+            await releaseToRiders(payment.deliveryId);
+          } else {
+            // The money came in for an order that is no longer waiting for it (cancelled, say).
+            // It is not sent to riders; a person decides about the refund.
+            await notifyAdmins({
+              type: 'PAYMENT',
+              title: 'Payment arrived for an order that is no longer waiting for it',
+              body: `Order ${delivery?.orderTag ?? payment.deliveryId} is ${delivery?.status ?? 'missing'}, but Paystack has just confirmed its payment of \u20A6${Math.round(payment.amount).toLocaleString('en-NG')} (${reference}). Check whether it needs a refund.`,
+              data: { deliveryId: payment.deliveryId },
+            });
+          }
+        }
+      }
+    } catch (e) {
+      // Paystack sends the message again after a failure.
+      console.error('[webhook] could not apply charge.success', reference, '-', (e as Error).message);
+      return res.sendStatus(500);
     }
   }
 

@@ -657,10 +657,11 @@ router.get(
       }),
     ]);
 
-    // Unpaid earnings per rider (delivery commissions and referral bonuses).
+    // Unpaid earnings per rider (delivery commissions and referral bonuses). Earnings already inside
+    // a withdrawal the rider started are left out: Paystack is sending those.
     const owedGroups = await prisma.riderEarning.groupBy({
       by: ['riderProfileId'],
-      where: { status: 'PENDING' },
+      where: { status: 'PENDING', payoutId: null },
       _sum: { amount: true },
       _count: { _all: true },
       _min: { createdAt: true },
@@ -714,6 +715,9 @@ router.get(
           account: p.rider.payoutAccount?.accountNumber ?? '—',
           date: p.paidAt ?? p.createdAt,
           status: p.status,
+          // True for a withdrawal the rider started (sent by Paystack); false for one recorded here.
+          auto: p.auto,
+          note: p.failureReason,
         })),
       },
     });
@@ -740,8 +744,9 @@ router.post(
     if (!rider.payoutAccount) throw new AppError('This rider has not added a bank account yet', 400);
 
     const payout = await prisma.$transaction(async (tx) => {
+      // Earnings inside a withdrawal the rider started are not owed by hand: Paystack is sending them.
       const pending = await tx.riderEarning.findMany({
-        where: { riderProfileId: riderId, status: 'PENDING' },
+        where: { riderProfileId: riderId, status: 'PENDING', payoutId: null },
         select: { id: true, amount: true },
       });
       const amount = Math.round(pending.reduce((sum, e) => sum + e.amount, 0));
@@ -762,7 +767,7 @@ router.post(
         },
       });
       const settled = await tx.riderEarning.updateMany({
-        where: { id: { in: pending.map((e) => e.id) }, status: 'PENDING' },
+        where: { id: { in: pending.map((e) => e.id) }, status: 'PENDING', payoutId: null },
         data: { status: 'PAID', payoutId: created.id, paidAt: new Date() },
       });
       if (settled.count !== pending.length) throw new AppError('Some earnings changed while recording. Try again.', 409);

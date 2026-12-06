@@ -1,6 +1,13 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+/** A whole number from the environment, kept inside sensible bounds; the fallback when unset or not a number. */
+function wholeNumber(name: string, fallback: number, min: number, max: number): number {
+  const value = Number(process.env[name]);
+  if (process.env[name] === undefined || process.env[name] === '' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
 export const config = {
   env: process.env.NODE_ENV || 'development',
   port: parseInt(process.env.PORT || '3000', 10),
@@ -23,6 +30,26 @@ export const config = {
   paystack: {
     secretKey: process.env.PAYSTACK_SECRET_KEY || '',
     publicKey: process.env.PAYSTACK_PUBLIC_KEY || '',
+    // Only ever changed by tests, which point it at a stand-in server.
+    apiUrl: (process.env.PAYSTACK_API_URL || 'https://api.paystack.co').replace(/\/+$/, ''),
+  },
+
+  // Rider withdrawals: a rider sends their own earnings to their bank through Paystack Transfers.
+  // OFF unless WITHDRAWALS_ENABLED=true; while off, riders are paid by hand as before.
+  withdrawals: {
+    enabled: process.env.WITHDRAWALS_ENABLED === 'true',
+    // An earning can be withdrawn this long after the delivery. Limits what a fake delivery can cash out.
+    holdHours: wholeNumber('WITHDRAWAL_HOLD_HOURS', 24, 0, 24 * 30),
+    // Smallest withdrawal, in naira. Each one costs a transfer fee, so tiny ones are not worth sending.
+    minAmount: wholeNumber('WITHDRAWAL_MIN_NGN', 1000, 100, 1_000_000),
+    // Withdrawals one rider can make in any 24 hours.
+    perDay: wholeNumber('WITHDRAWALS_PER_DAY', 3, 1, 50),
+    // The most one rider can withdraw in any 24 hours, in naira.
+    riderDailyLimit: wholeNumber('WITHDRAWAL_RIDER_DAILY_NGN', 100_000, 1000, 100_000_000),
+    // The most all riders together can withdraw in any 24 hours, in naira. A brake, in case something goes wrong.
+    totalDailyLimit: wholeNumber('WITHDRAWAL_TOTAL_DAILY_NGN', 500_000, 1000, 1_000_000_000),
+    // After the bank account changes, withdrawals wait this long.
+    accountChangeHoldHours: 24,
   },
 
   google: {

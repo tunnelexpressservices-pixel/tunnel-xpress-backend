@@ -5,6 +5,7 @@ import { initializeSocketIO } from './socket';
 import prisma from './lib/prisma';
 import { runDataFixes } from './lib/dataFixes';
 import { checkWaitingRiders } from './lib/documentCheck';
+import { startWithdrawalChecks } from './lib/withdrawals';
 
 const server = http.createServer(app);
 
@@ -28,6 +29,8 @@ async function main() {
     runDataFixes();
     // Document checks for riders still waiting, once the server has settled.
     setTimeout(checkWaitingRiders, 30_000).unref();
+    // Rider withdrawals that have no final answer from Paystack yet are followed up every few minutes.
+    startWithdrawalChecks();
 
     server.listen(config.port, () => {
       console.log(`✓ Server running on port ${config.port}`);

@@ -225,6 +225,11 @@ model RiderPayoutAccount {
   accountName    String
   last4          String
   status         PayoutAccountStatus @default(UNVERIFIED)
+  // Paystack's handle for this bank account, created on the first withdrawal. Cleared when the account changes.
+  recipientCode  String?
+  // When the bank or account number last changed. Withdrawals wait a day after a change, so a
+  // stolen login cannot redirect a rider's money at once. Null = unchanged since before withdrawals.
+  detailsChangedAt DateTime?
   createdAt      DateTime            @default(now())
   updatedAt      DateTime            @updatedAt
 
@@ -233,7 +238,13 @@ model RiderPayoutAccount {
   @@map("rider_payout_accounts")
 }
 
-// A settled batch of earnings paid out to the rider.
+// A batch of earnings paid out to the rider: either recorded by an admin after a bank transfer
+// they made by hand, or a withdrawal the rider asked for (auto), sent through Paystack.
+//
+// A withdrawal is PROCESSING from the moment the rider asks until Paystack says how it ended.
+// While it is PROCESSING its earnings still read PENDING but carry this payout's id, which keeps
+// them out of the next withdrawal and out of the admin's "to pay" list. PAID marks them paid;
+// FAILED hands them back (payoutId cleared).
 model Payout {
   id              String       @id @default(uuid())
   riderProfileId  String
@@ -242,6 +253,12 @@ model Payout {
   status          PayoutStatus @default(PENDING)
   payoutAccountId String?
   periodMonth     String?
+  // True for a rider's withdrawal sent through Paystack; false for a payout an admin recorded.
+  auto            Boolean      @default(false)
+  // Paystack's own code for the transfer, once it has accepted it.
+  transferCode    String?
+  // Why a withdrawal failed, or a note while it is stuck. For the admin, never shown to the rider.
+  failureReason   String?
   createdAt       DateTime     @default(now())
   paidAt          DateTime?
 
@@ -249,6 +266,7 @@ model Payout {
   earnings RiderEarning[]
 
   @@index([riderProfileId, createdAt])
+  @@index([auto, status])
   @@map("payouts")
 }
 

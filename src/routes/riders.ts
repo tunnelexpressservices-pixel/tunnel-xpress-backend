@@ -12,6 +12,8 @@ import { maybeRewardReferral } from '../lib/referralReward';
 import { submitRating } from '../lib/ratings';
 import { queueDocumentCheck } from '../lib/documentCheck';
 import { emitDeliveryStatus, emitNotification, notifyAdmins } from '../socket';
+import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
+import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 
 const router = Router();
 
@@ -494,12 +496,14 @@ router.get(
     if (range === 'paid') {
       // Payouts are recorded here only when money has actually been sent
       // (operations, or a future Paystack transfer job) — never simulated.
+      // Only money that has landed. A withdrawal that failed, or is still on its way, is not "paid"
+      // (the app lists every row here as Paid).
       const payouts = await prisma.payout.findMany({
-        where: { riderProfileId: profile.id },
+        where: { riderProfileId: profile.id, status: 'PAID' },
         orderBy: { createdAt: 'desc' },
         take: 100,
       });
-      const totalPaid = payouts.filter((p) => p.status === 'PAID').reduce((s, p) => s + p.amount, 0);
+      const totalPaid = payouts.reduce((s, p) => s + p.amount, 0);
       // Group payouts by month label.
       const groups: Record<string, { month: string; total: number; payouts: any[] }> = {};
       for (const p of payouts) {
@@ -518,8 +522,12 @@ router.get(
       include: { delivery: { select: { orderTag: true, packageName: true, pickupAddress: true, dropoffAddress: true } } },
     });
     const totalPending = earnings.reduce((s, e) => s + e.amount, 0);
+    const withdrawal = await withdrawalStatus(profile.id);
+    const readyBefore = Date.now() - withdrawal.holdHours * 3_600_000;
     const breakdown = earnings.map((e) => ({
       id: e.id,
+      // Where this earning stands for withdrawing: in a withdrawal on its way, ready, or still inside the waiting time.
+      state: e.payoutId ? 'processing' : e.createdAt.getTime() <= readyBefore ? 'ready' : 'hold',
       deliveryId: e.deliveryId ?? '',
       orderTag: e.delivery?.orderTag ?? 'BONUS',
       packageName: e.delivery?.packageName ?? e.label ?? 'Bonus',
@@ -542,26 +550,21 @@ router.get(
     const yestSum = yestAgg._sum.amount ?? 0;
     const deltaPct = yestSum > 0 ? Math.round(((todaySum - yestSum) / yestSum) * 100) : null;
 
-    res.json({ success: true, data: { totalPending, breakdown, hasPayoutDetails, deltaPct } });
+    res.json({ success: true, data: { totalPending, breakdown, hasPayoutDetails, deltaPct, withdrawal } });
   })
 );
 
-// ─── REQUEST A PAYOUT (disabled: payouts are weekly, sent by operations) ─────────
+// ─── WITHDRAW EARNINGS ──────────────────────────────────
+// Sends everything that is ready to the rider's bank account through Paystack. While withdrawals
+// are switched off (WITHDRAWALS_ENABLED) this only explains that payouts are sent weekly.
 router.post(
   '/payouts/request',
   asyncHandler(async (req: Request, res: Response) => {
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
 
-    const account = await prisma.riderPayoutAccount.findUnique({ where: { riderProfileId: profile.id } });
-    if (!account || account.status !== 'VERIFIED') {
-      throw new AppError('Add a verified payout account before requesting a payout', 400);
-    }
-
-    // Payouts are recorded only when money has actually been sent (weekly, by
-    // operations). This endpoint used to mark everything as paid on request
-    // without any transfer; the app never calls it, so it now just says so.
-    throw new AppError('Payouts are sent to your bank account every week. You do not need to request one.', 400);
+    const receipt = await requestWithdrawal(profile.id);
+    res.json({ success: true, message: receipt.message, data: { reference: receipt.reference, amount: receipt.amount, status: receipt.status } });
   })
 );
 
@@ -590,9 +593,26 @@ router.post(
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
 
-    const { accountNumber, bankCode, bankName, accountName } = req.body as {
-      accountNumber: string; bankCode: string; bankName: string; accountName: string;
-    };
+    const { accountNumber, bankCode, bankName } = req.body as { accountNumber: string; bankCode: string; bankName: string };
+    let accountName = String(req.body.accountName);
+
+    // Whose account this is comes from the bank, never from the phone: money is sent here without a
+    // person checking it, so a name typed into the request must not be what passes the identity check.
+    if (paystackReady()) {
+      const looked = await resolveAccountName(accountNumber, bankCode);
+      if (!looked.ok) {
+        if (looked.unknown) throw new AppError('We could not reach the bank to confirm this account. Please try again in a moment.', 503);
+        return res.status(422).json({ success: false, error: 'resolve_failed', message: 'The bank could not find this account. Check the account number and bank.' });
+      }
+      accountName = looked.accountName;
+    }
+
+    const existing = await prisma.riderPayoutAccount.findUnique({ where: { riderProfileId: profile.id } });
+    const changed = !existing || existing.accountNumber !== accountNumber || existing.bankCode !== bankCode;
+    if (changed && existing) {
+      const onItsWay = await prisma.payout.findFirst({ where: { riderProfileId: profile.id, auto: true, status: { in: ['PENDING', 'PROCESSING'] } }, select: { id: true } });
+      if (onItsWay) throw new AppError('A withdrawal is on its way to your current account. You can change your bank details once it lands.', 409);
+    }
 
     // Compare against the KYC name when available.
     const verification = await prisma.riderVerification.findUnique({ where: { riderProfileId: profile.id }, select: { fullName: true } });
@@ -607,11 +627,21 @@ router.post(
     }
 
     const last4 = accountNumber.slice(-4);
+    // A new or different account starts the waiting time before withdrawals, and drops Paystack's handle for the old one.
+    const fresh = changed ? { detailsChangedAt: new Date(), recipientCode: null } : {};
     const account = await prisma.riderPayoutAccount.upsert({
       where: { riderProfileId: profile.id },
-      create: { riderProfileId: profile.id, accountNumber, bankCode, bankName, accountName, last4, status: 'VERIFIED' },
-      update: { accountNumber, bankCode, bankName, accountName, last4, status: 'VERIFIED' },
+      create: { riderProfileId: profile.id, accountNumber, bankCode, bankName, accountName, last4, status: 'VERIFIED', detailsChangedAt: new Date() },
+      update: { accountNumber, bankCode, bankName, accountName, last4, status: 'VERIFIED', ...fresh },
     });
+    if (changed && existing) {
+      // If someone else changed it, the rider hears about it while withdrawals are still on hold.
+      emitNotification(req.user!.userId, {
+        type: 'PAYMENT',
+        title: 'Payout bank account changed',
+        body: `Your payouts will now go to ${bankName} account ending ${last4}. If you did not make this change, contact support straight away.`,
+      });
+    }
     res.json({ success: true, data: { status: account.status, bankName: account.bankName, accountName: account.accountName, last4: account.last4 } });
   })
 );
