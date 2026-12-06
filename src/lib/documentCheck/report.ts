@@ -1,4 +1,5 @@
 import { ageOn, codeKey, compareNames, dateIsPrinted, datesIn, daysBetween, findCode, findName, formatDate, idNumbersIn, nameKey, parseDate, platesIn, sameDate, today, type PrintedDate } from './compare';
+import { DIFFERENT_PERSON, SAME_PERSON, type FaceFindings } from './faceCheck';
 import { SLOT_NAMES, type LoadedImage, type Slot } from './images';
 import type { Reading } from './reader';
 
@@ -8,11 +9,12 @@ import type { Reading } from './reader';
  * decisions are plain code, so the same inputs always give the same report.
  *
  * The photos are read as text, so the question for each typed detail is
- * whether it can be found on the document.
+ * whether it can be found on the document. The selfie is compared with the
+ * portrait on the ID and the permit, and each file is asked where it came from.
  */
 
 /** Raised when the checks change, so riders still waiting are checked again. */
-export const REPORT_VERSION = 3;
+export const REPORT_VERSION = 4;
 
 export type Result = 'pass' | 'warn' | 'fail' | 'info';
 export type Group = 'Photos' | 'Identity' | 'Selfie' | 'Permit' | 'Vehicle' | 'Other riders';
@@ -45,7 +47,13 @@ export interface ReportInput {
   images: LoadedImage[];
   reading: Reading | null;
   readerNote?: string;
+  /** The faces found in the selfie, ID and permit; null when the comparison did not run. */
+  faces: FaceFindings | null;
+  /** Why the comparison did not run, when it should have. */
+  facesError?: string | null;
   others: OtherRider[];
+  /** When the rider sent the documents. */
+  sentAt: Date;
   now: Date;
 }
 
@@ -60,6 +68,10 @@ export interface Report {
   checks: Check[];
   /** The text read from each photo, so the reviewer can see what the checks were based on. */
   read: { id: string | null; permit: string | null; vehicle: string | null } | null;
+  /** The face comparison behind the selfie checks, kept so the cut-off points can be tuned on real riders. */
+  faces: FaceFindings | null;
+  /** Why the faces were not compared, for whoever maintains the server; not shown to the reviewer. */
+  facesError: string | null;
   /** A ready-to-send message for the rider, built from the problems they can fix. */
   suggestedMessage: string | null;
   /** Kept so later submissions can be compared with this one. */
@@ -95,10 +107,26 @@ const snippet = (text: string, max: number) => {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
+/** Likeness as the reviewer sees it: 0 to 100. */
+const outOf100 = (score: number) => Math.max(0, Math.round(score * 100));
+
+// Programs that change pictures. A phone's own camera software is not one of them.
+const EDITORS = /photoshop|lightroom|adobe|gimp|picsart|snapseed|canva|pixlr|photopea|affinity|paint\.net|paintshop|corel|inshot|polarr|vsco|facetune|faceapp|remini|meitu|airbrush|youcam|pixelmator|luminar|capture one|fotor|befunky|lunapic|photoscape|photodirector|photo ?editor|ms paint|windows photo|microsoft/i;
+
+/** The day a photo was taken, in Nigerian time, and how long before it was sent when that is more than a few days. */
+function takenInWords(takenAt: string, sentAt: Date): string {
+  const at = new Date(Date.parse(takenAt) + 3_600_000);
+  const day = formatDate({ y: at.getUTCFullYear(), m: at.getUTCMonth() + 1, d: at.getUTCDate() });
+  const days = Math.floor((sentAt.getTime() - Date.parse(takenAt)) / 86_400_000);
+  if (days < 3) return `taken ${day}`;
+  const ago = days < 60 ? `${days} days` : days < 730 ? `${Math.round(days / 30)} months` : `${Math.floor(days / 365)} years`;
+  return `taken ${day}, ${ago} before it was sent`;
+}
+
 const datesInWords = (dates: PrintedDate[]) => list(dates.slice(0, 5).map((d) => (d.short ? `${formatDate(d).slice(0, -4)}’${String(d.y).slice(2)}` : formatDate(d))));
 
 export function buildReport(input: ReportInput): Report {
-  const { typed, account, images, reading, others } = input;
+  const { typed, account, images, reading, faces, others } = input;
   const now = today(input.now);
   const checks: Check[] = [];
   const add = (group: Group, id: string, result: Result, title: string, detail: string, riderMessage?: string) =>
@@ -146,6 +174,39 @@ export function buildReport(input: ReportInput): Report {
     else add('Photos', 'same_photo', 'fail', 'Same photo used twice', `The ${names} are the exact same file.`, `You sent the same photo for your ${names}. Please send a separate photo for each.`);
   }
 
+  // Where each photo came from, as far as the file says. The vehicle photo is left out: it proves nothing about the rider.
+  const fromCamera: string[] = [];
+  const noDetails: Slot[] = [];
+  for (const slot of ['idFront', 'idBack', 'selfie', 'permit'] as Slot[]) {
+    const source = sent(slot)?.source;
+    if (!source) continue;
+    const name = SLOT_NAMES[slot];
+    const retake = slot === 'selfie' ? 'Please take a new selfie with your phone camera and send that one, not a saved picture.' : `Please take a new photo of your ${inSentence(name)} with your phone camera and send that one, not a saved or edited copy.`;
+    const long = Math.max(source.width ?? 0, source.height ?? 0);
+    const short = Math.min(source.width ?? 0, source.height ?? 0);
+    if (source.software && EDITORS.test(source.software)) {
+      add('Photos', `source_${slot}`, 'warn', `${name} was saved by an editing program`, `The file names ${quote(source.software)}. That does not prove anything was changed, but a photo for verification should come straight from the camera.`, retake);
+    } else if (source.kind === 'png' || source.kind === 'gif') {
+      add('Photos', `source_${slot}`, 'warn', `${name} is not a camera photo`, 'Phone cameras do not save photos in this file format. Screenshots and pictures saved from an editing app are stored this way.', retake);
+    } else if (!source.camera && short > 0 && long / short >= 1.95) {
+      add('Photos', `source_${slot}`, 'warn', `${name} looks like a screenshot`, 'It has the tall shape of a phone screen and carries no camera details.', retake);
+    } else if (source.camera) {
+      fromCamera.push(`${name}: ${source.camera}${source.takenAt ? `, ${takenInWords(source.takenAt, input.sentAt)}` : ''}`);
+    } else {
+      noDetails.push(slot);
+    }
+  }
+  if (fromCamera.length) add('Photos', 'source_camera', 'pass', 'Taken with a phone camera', `${fromCamera.join('. ')}.`);
+  if (noDetails.length) {
+    add(
+      'Photos',
+      'source_unknown',
+      'info',
+      `No camera details on the ${list(noDetails.map((slot) => inSentence(SLOT_NAMES[slot])))}`,
+      `A photo taken with the phone camera carries the phone's make and the time. ${noDetails.length === 1 ? 'This one does' : 'These do'} not, so ${noDetails.length === 1 ? 'it' : 'they'} may be a download or a picture forwarded through WhatsApp, which removes the details. Look a little more closely.`,
+    );
+  }
+
   // ─── Identity ─────────────────────────────────────────
   const typedBirth = parseDate(typed.dateOfBirth);
   const idText = textOf('idFront') === undefined ? undefined : [textOf('idFront'), textOf('idBack')].filter(Boolean).join('\n');
@@ -180,6 +241,10 @@ export function buildReport(input: ReportInput): Report {
     }
   }
 
+  if (faces?.id?.count === 0) {
+    add('Identity', 'id_face', 'warn', 'No face found on the ID', "The front of an ID shows the holder's photo, and none was found. It may be the wrong side, another kind of document, or too blurry.", 'Please send a clear photo of the front of your ID, with your photo on it visible.');
+  }
+
   if (!typedBirth) {
     add('Identity', 'age', 'warn', 'Date of birth typed is not a real date', `Rider typed ${quote(typed.dateOfBirth)}.`, 'Please enter your date of birth as DD/MM/YYYY.');
   } else {
@@ -201,24 +266,68 @@ export function buildReport(input: ReportInput): Report {
   }
 
   // ─── Selfie ───────────────────────────────────────────
-  if (reading && (reading.selfieFaces !== null || textOf('selfie') !== undefined)) {
+  // The checker's own count of faces is used when it looked at the selfie; otherwise the count from the rider's phone.
+  const counted = faces?.selfie ? { faces: faces.selfie.count, by: 'The checker' } : reading && reading.selfieFaces !== null ? { faces: reading.selfieFaces, by: "The rider's phone" } : null;
+  const selfieText = textOf('selfie');
+  if (counted || selfieText !== undefined) {
     const retake = 'Your selfie must be a photo of your own face, taken now, with nothing covering it. Please take it again.';
-    const selfieText = textOf('selfie') ?? '';
-    const faces = reading.selfieFaces;
-    if (kindsIn(selfieText).length || lettersAndDigits(selfieText) >= 80) {
-      add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(selfieText, 80))}.`, retake);
-    } else if (faces === 0) {
-      // A warning, not a failure: a dark or badly angled selfie can hide a face from the phone's detector.
-      add('Selfie', 'selfie', 'warn', 'No face found in the selfie', "The rider's phone found no face in it. It may not show a face, or the face is covered or too dark.", retake);
-    } else if (faces !== null && faces > 1) {
-      add('Selfie', 'selfie', 'warn', 'Selfie shows more than one face', `${faces} faces were found. It is not clear which is the rider.`, 'Your selfie must show only you. Please take it again.');
-    } else if (faces === 1) {
-      add('Selfie', 'selfie', 'pass', 'Selfie shows one face', 'One person, and no document in the photo.');
+    const text = selfieText ?? '';
+    if (kindsIn(text).length || lettersAndDigits(text) >= 80) {
+      add('Selfie', 'selfie', 'fail', 'Selfie looks like a document', `Printed text was found in it: ${quote(snippet(text, 80))}.`, retake);
+    } else if (counted?.faces === 0) {
+      // A warning, not a failure: a dark or badly angled selfie can hide a face from the detector.
+      add('Selfie', 'selfie', 'warn', 'No face found in the selfie', `${counted.by} found no face in it. It may not show a face, or the face is covered or too dark.`, retake);
+    } else if (counted && counted.faces > 1) {
+      add('Selfie', 'selfie', 'warn', 'Selfie shows more than one face', `${counted.faces} faces were found. It is not clear which is the rider.`, 'Your selfie must show only you. Please take it again.');
+    } else if (counted) {
+      add('Selfie', 'selfie', 'pass', 'Selfie shows one face', selfieText === undefined ? 'One person.' : 'One person, and no document in the photo.');
     } else {
-      add('Selfie', 'selfie', 'pass', 'Selfie is not a document', "No printed text was found in it. The rider's phone could not count faces, so look at the photo yourself.");
+      add('Selfie', 'selfie', 'pass', 'Selfie is not a document', 'No printed text was found in it. Faces could not be counted, so look at the photo yourself.');
     }
   }
-  add('Selfie', 'face', 'info', 'Compare the selfie with the ID photo yourself', 'The checker does not match faces. This step is still yours.');
+
+  // Is the selfie the person on the documents? The better of the ID and the permit counts: one of them may be old.
+  let faceMatched = false;
+  const selfieFile = sent('selfie')?.fingerprint;
+  if (!faces) {
+    add('Selfie', 'face', 'info', 'Compare the selfie with the ID photo yourself', 'The faces were not compared automatically this time. This step is still yours.');
+  } else if (selfieFile && (selfieFile === sent('idFront')?.fingerprint || selfieFile === sent('permit')?.fingerprint)) {
+    add('Selfie', 'face', 'info', 'Selfie was not compared with the ID photo', 'The selfie is the same file as one of the documents, so there is nothing to compare.');
+  } else {
+    const compared = [
+      { doc: 'ID', score: faces.selfieVsId, width: faces.id?.width ?? null },
+      { doc: 'permit', score: faces.selfieVsPermit, width: faces.permit?.width ?? null },
+    ]
+      .flatMap((c) => (c.score === null ? [] : [{ ...c, score: c.score }]))
+      .sort((x, y) => y.score - x.score);
+    const best = compared[0];
+    if (!best) {
+      const why = !faces.selfie ? 'The selfie could not be opened' : faces.selfie.count === 0 ? 'No face was found in the selfie' : 'No face was found on the ID or the permit';
+      add('Selfie', 'face', 'info', 'Selfie could not be compared with the ID photo', `${why}. Compare them yourself.`);
+    } else {
+      const photos = compared.length > 1 ? 'ID or permit photo' : `${best.doc} photo`;
+      const scale = `Likeness ${outOf100(best.score)} out of 100, where ${outOf100(SAME_PERSON)} or more is a match and under ${outOf100(DIFFERENT_PERSON)} is not.`;
+      const other = compared[1] ? ` Against the ${compared[1].doc} photo it scored ${outOf100(compared[1].score)}.` : '';
+      const small = best.width !== null && best.width < 40;
+      const tiny = small ? ' The portrait on the document is very small in the photo, which makes the comparison less sure.' : '';
+      const closer = small ? ' Please also take the photo of your ID from closer, so the ID fills the picture.' : '';
+      if (best.score >= SAME_PERSON) {
+        faceMatched = true;
+        add('Selfie', 'face', 'pass', `Selfie matches the photo on the ${best.doc}`, `${scale}${other} Still glance at both photos before you approve.`);
+      } else if (best.score >= DIFFERENT_PERSON) {
+        add('Selfie', 'face', 'warn', `Not sure the selfie matches the ${photos}`, `${scale}${other} This one is too close to call. An old, small or faded document photo, or a changed look (beard, hair, weight, age), can cause it. Compare the photos yourself.${tiny}`);
+      } else {
+        add(
+          'Selfie',
+          'face',
+          'warn',
+          `Selfie does not look like the ${photos}`,
+          `${scale}${other} A score this low usually means a different person, but a very old or poor document photo can cause it too. Compare the photos carefully before you decide.${tiny}`,
+          `Your selfie could not be matched to the photo on your ID. Please take the selfie again in good light, facing the camera, without a cap or glasses. If the photo on your ID is very old, send a newer ID if you have one.${closer}`,
+        );
+      }
+    }
+  }
 
   // ─── Permit ───────────────────────────────────────────
   const typedExpiry = parseDate(typed.permitExpiry);
@@ -306,7 +415,7 @@ export function buildReport(input: ReportInput): Report {
   let summary: string;
   if (fails) summary = `${plural(fails, 'problem', 'problems')} found${warns ? `, and ${plural(warns, 'more thing', 'more things')} to look at` : ''}.`;
   else if (warns) summary = `No clear problem, but ${plural(warns, 'thing needs', 'things need')} a look.`;
-  else if (documentsRead) summary = 'Everything typed was found on the documents. Compare the selfie with the ID photo, then decide.';
+  else if (documentsRead) summary = faceMatched ? 'Everything typed was found on the documents, and the selfie matches the document photo.' : 'Everything typed was found on the documents. Compare the selfie with the ID photo, then decide.';
   else summary = 'The basic checks passed.';
   if (!documentsRead) summary += ' The photos themselves were not read, so compare them with the typed details yourself.';
 
@@ -324,6 +433,8 @@ export function buildReport(input: ReportInput): Report {
     readerNote: documentsRead ? null : input.readerNote ?? null,
     checks,
     read: reading ? { id: idText ? snippet(idText, 700) : null, permit: permitText ? snippet(permitText, 700) : null, vehicle: vehicleText ? snippet(vehicleText, 300) : null } : null,
+    faces,
+    facesError: input.facesError ?? null,
     suggestedMessage,
     fingerprints: Object.fromEntries(images.flatMap((i) => (i.fingerprint ? [[i.slot, i.fingerprint]] : []))),
     idNumbers,

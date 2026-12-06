@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import prisma from '../prisma';
+import { findFaces, type FaceFindings, type FaceJob } from './faceCheck';
 import { loadImage, type Slot } from './images';
 import { NO_READING_NOTE, readingFromApp } from './reader';
 import { buildReport, REPORT_VERSION, type OtherRider, type Report } from './report';
@@ -8,8 +9,9 @@ import { buildReport, REPORT_VERSION, type OtherRider, type Report } from './rep
  * Rider document checker.
  *
  * When a rider sends their verification, what their phone read from the photos
- * is compared with what they typed and with other riders' submissions, and a
- * report is saved for the admin. The checker only advises: approving or
+ * is compared with what they typed and with other riders' submissions, the
+ * selfie is compared with the portrait on the documents, and a report is saved
+ * for the admin. The checker only advises: approving or
  * sending the rider back stays a human decision.
  */
 
@@ -43,6 +45,9 @@ async function otherRiders(riderProfileId: string): Promise<OtherRider[]> {
   });
 }
 
+/** The photos that show a face: the files are kept long enough to compare them. */
+const FACE_PHOTOS: Slot[] = ['selfie', 'idFront', 'permit'];
+
 async function check(riderProfileId: string): Promise<void> {
   const v = await prisma.riderVerification.findUnique({
     where: { riderProfileId },
@@ -64,29 +69,45 @@ async function check(riderProfileId: string): Promise<void> {
     ['permit', v.permitUrl],
     ['vehicle', v.vehiclePhotoUrl],
   ];
-  const images = await Promise.all(sent.flatMap(([slot, url]) => (url ? [loadImage(slot, url)] : [])));
+  const images = await Promise.all(sent.flatMap(([slot, url]) => (url ? [loadImage(slot, url, FACE_PHOTOS.includes(slot))] : [])));
   const others = await otherRiders(riderProfileId);
   const reading = readingFromApp(v.photoReadings);
 
-  const report = buildReport({
-    typed: v,
-    account: {
-      name: fullName(v.riderProfile.user),
-      bankAccountName: v.riderProfile.payoutAccount?.accountName ?? null,
-    },
-    images,
-    reading,
-    readerNote: reading ? undefined : NO_READING_NOTE,
-    others,
-    now: new Date(),
-  });
+  const photo = (slot: Slot) => images.find((i) => i.slot === slot);
+  // A licence sent as both the ID and the permit is one file, so it is looked at once.
+  const permitIsTheId = Boolean(photo('permit')?.fingerprint) && photo('permit')?.fingerprint === photo('idFront')?.fingerprint;
+  const job: FaceJob = { selfie: photo('selfie')?.bytes, idFront: photo('idFront')?.bytes, permit: permitIsTheId ? undefined : photo('permit')?.bytes };
+  for (const image of images) delete image.bytes;
 
+  const build = (faces: FaceFindings | null, facesError: string | null) =>
+    buildReport({
+      typed: v,
+      account: {
+        name: fullName(v.riderProfile.user),
+        bankAccountName: v.riderProfile.payoutAccount?.accountName ?? null,
+      },
+      images,
+      reading,
+      readerNote: reading ? undefined : NO_READING_NOTE,
+      faces,
+      facesError,
+      others,
+      sentAt: v.submittedAt,
+      now: new Date(),
+    });
   // Saved only if the rider has not sent new documents meanwhile: a newer
   // submission queues its own check, and this result would describe the old one.
-  await prisma.riderVerification.updateMany({
-    where: { id: v.id, submittedAt: v.submittedAt },
-    data: { checkReport: report as unknown as Prisma.InputJsonValue, checkVerdict: report.verdict, checkedAt: new Date() },
-  });
+  const save = (report: Report) =>
+    prisma.riderVerification.updateMany({
+      where: { id: v.id, submittedAt: v.submittedAt },
+      data: { checkReport: report as unknown as Prisma.InputJsonValue, checkVerdict: report.verdict, checkedAt: new Date() },
+    });
+
+  // The face comparison is the one heavy step. The report is saved without it first, so that if the
+  // step ever brought the server down, this rider would not be checked again on every restart.
+  if (job.selfie || job.idFront) await save(build(null, 'the comparison did not finish'));
+  const { findings, error } = await findFaces(job);
+  await save(build(findings, error));
 }
 
 // One check at a time, in the order they were asked for.

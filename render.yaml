@@ -8,6 +8,10 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      # Face comparison (onnxruntime-node) would download GPU libraries at install; the server has none.
+      # .npmrc says the same, so the build is right even where this file is not applied.
+      - key: ONNXRUNTIME_NODE_INSTALL
+        value: skip
 
       # ── Secrets: set the values in the Render dashboard when prompted.
       #    Copy each one from backend/.env (never commit them).
