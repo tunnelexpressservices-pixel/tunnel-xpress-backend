@@ -64,10 +64,10 @@ export type FaceReply = { ok: true; findings: FaceFindings } | { ok: false; erro
 
 const WORKER = path.join(__dirname, `faceWorker${path.extname(__filename)}`);
 const TIME_LIMIT = 120_000;
-// The worker peaks at about 150 MB with full-size phone photos. With less than this free it is not
-// started: running out of memory would restart the whole server, and a skipped comparison only
-// means the reviewer compares the photos by eye.
-const MEMORY_NEEDED_MB = 230;
+// The worker has peaked at about 230 MB on the live server (150 MB on a Windows machine). With less
+// than this free it is not started: running out of memory would restart the whole server, and a
+// skipped comparison only means the reviewer compares the photos by eye.
+const MEMORY_NEEDED_MB = 320;
 
 /**
  * Memory the server may still use, in MB: its limit minus what is in use, not counting file cache
@@ -132,7 +132,12 @@ export function findFaces(job: FaceJob): Promise<FaceResult> {
     let worker: ChildProcess;
     try {
       // "advanced" lets the photos cross to the worker as bytes instead of text.
-      worker = fork(WORKER, [], { serialization: 'advanced', execArgv: [...process.execArgv, '--max-old-space-size=256', '--expose-gc'] });
+      worker = fork(WORKER, [], {
+        serialization: 'advanced',
+        execArgv: [...process.execArgv, '--max-old-space-size=256', '--expose-gc'],
+        // On Linux the default allocator keeps a pool per thread and returns little of it; two pools hold the worker's memory down.
+        env: { ...process.env, MALLOC_ARENA_MAX: '2' },
+      });
     } catch (err) {
       return finish(null, err instanceof Error ? err.message : String(err));
     }

@@ -14,7 +14,7 @@ import type { Reading } from './reader';
  */
 
 /** Raised when the checks change, so riders still waiting are checked again. */
-export const REPORT_VERSION = 4;
+export const REPORT_VERSION = 5;
 
 export type Result = 'pass' | 'warn' | 'fail' | 'info';
 export type Group = 'Photos' | 'Identity' | 'Selfie' | 'Permit' | 'Vehicle' | 'Other riders';
@@ -176,25 +176,38 @@ export function buildReport(input: ReportInput): Report {
 
   // Where each photo came from, as far as the file says. The vehicle photo is left out: it proves nothing about the rider.
   const fromCamera: string[] = [];
+  const notCamera: Slot[] = [];
+  const screenshots: Slot[] = [];
   const noDetails: Slot[] = [];
+  const named = (slots: Slot[]) => list(slots.map((slot) => inSentence(SLOT_NAMES[slot])));
+  const retake = (slots: Slot[]) => {
+    if (slots.length === 1 && slots[0] === 'selfie') return 'Please take a new selfie with your phone camera and send that one, not a saved picture.';
+    if (slots.length === 1) return `Please take a new photo of your ${named(slots)} with your phone camera and send that one, not a saved or edited copy.`;
+    return `Please take new photos of your ${named(slots)} with your phone camera and send those, not saved or edited copies.`;
+  };
   for (const slot of ['idFront', 'idBack', 'selfie', 'permit'] as Slot[]) {
     const source = sent(slot)?.source;
     if (!source) continue;
     const name = SLOT_NAMES[slot];
-    const retake = slot === 'selfie' ? 'Please take a new selfie with your phone camera and send that one, not a saved picture.' : `Please take a new photo of your ${inSentence(name)} with your phone camera and send that one, not a saved or edited copy.`;
     const long = Math.max(source.width ?? 0, source.height ?? 0);
     const short = Math.min(source.width ?? 0, source.height ?? 0);
     if (source.software && EDITORS.test(source.software)) {
-      add('Photos', `source_${slot}`, 'warn', `${name} was saved by an editing program`, `The file names ${quote(source.software)}. That does not prove anything was changed, but a photo for verification should come straight from the camera.`, retake);
+      add('Photos', `source_${slot}`, 'warn', `${name} was saved by an editing program`, `The file names ${quote(source.software)}. That does not prove anything was changed, but a photo for verification should come straight from the camera.`, retake([slot]));
     } else if (source.kind === 'png' || source.kind === 'gif') {
-      add('Photos', `source_${slot}`, 'warn', `${name} is not a camera photo`, 'Phone cameras do not save photos in this file format. Screenshots and pictures saved from an editing app are stored this way.', retake);
+      notCamera.push(slot);
     } else if (!source.camera && short > 0 && long / short >= 1.95) {
-      add('Photos', `source_${slot}`, 'warn', `${name} looks like a screenshot`, 'It has the tall shape of a phone screen and carries no camera details.', retake);
+      screenshots.push(slot);
     } else if (source.camera) {
       fromCamera.push(`${name}: ${source.camera}${source.takenAt ? `, ${takenInWords(source.takenAt, input.sentAt)}` : ''}`);
     } else {
       noDetails.push(slot);
     }
+  }
+  if (notCamera.length) {
+    add('Photos', 'source_not_camera', 'warn', `${cap(named(notCamera))} ${notCamera.length === 1 ? 'is not a camera photo' : 'are not camera photos'}`, 'Phone cameras do not save photos in this file format. Screenshots and pictures saved from an editing app are stored this way.', retake(notCamera));
+  }
+  if (screenshots.length) {
+    add('Photos', 'source_screenshot', 'warn', `${cap(named(screenshots))} ${screenshots.length === 1 ? 'looks like a screenshot' : 'look like screenshots'}`, `${screenshots.length === 1 ? 'It has' : 'They have'} the tall shape of a phone screen and ${screenshots.length === 1 ? 'carries' : 'carry'} no camera details.`, retake(screenshots));
   }
   if (fromCamera.length) add('Photos', 'source_camera', 'pass', 'Taken with a phone camera', `${fromCamera.join('. ')}.`);
   if (noDetails.length) {
@@ -202,7 +215,7 @@ export function buildReport(input: ReportInput): Report {
       'Photos',
       'source_unknown',
       'info',
-      `No camera details on the ${list(noDetails.map((slot) => inSentence(SLOT_NAMES[slot])))}`,
+      `No camera details on the ${named(noDetails)}`,
       `A photo taken with the phone camera carries the phone's make and the time. ${noDetails.length === 1 ? 'This one does' : 'These do'} not, so ${noDetails.length === 1 ? 'it' : 'they'} may be a download or a picture forwarded through WhatsApp, which removes the details. Look a little more closely.`,
     );
   }
