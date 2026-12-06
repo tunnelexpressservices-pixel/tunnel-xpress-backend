@@ -52,6 +52,10 @@ export const config = {
     accountChangeHoldHours: 24,
   },
 
+  // The company's cut of each delivery fee, in percent; the rider keeps the rest. It applies to deliveries
+  // completed from now on: what a rider earned on an earlier delivery is recorded and never recalculated.
+  commissionPercent: wholeNumber('COMMISSION_PERCENT', 10, 0, 50),
+
   google: {
     mapsApiKey: process.env.GOOGLE_MAPS_API_KEY || '',
   },

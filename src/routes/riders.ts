@@ -14,6 +14,7 @@ import { queueDocumentCheck } from '../lib/documentCheck';
 import { emitDeliveryStatus, emitNotification, notifyAdmins } from '../socket';
 import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
 import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
+import { riderShareFor, riderShareOf } from '../lib/commission';
 
 const router = Router();
 
@@ -61,7 +62,20 @@ const ORDER_SELECT = {
   pickedUpAt: true,
   deliveredAt: true,
   customer: { select: { firstName: true, lastName: true, phone: true, avatarUrl: true } },
+  // Read only to work out `riderShare`; not sent to the app as it is.
+  riderEarning: { select: { amount: true } },
 } as const;
+
+type OrderRow = Prisma.DeliveryGetPayload<{ select: typeof ORDER_SELECT }>;
+
+/**
+ * An order as the rider's app gets it. `riderShare` is what this rider gets for it, so the app never
+ * has to know the commission: the recorded earning once delivered, today's commission before that.
+ */
+function forRider(order: OrderRow, earned?: number) {
+  const { riderEarning, ...rest } = order;
+  return { ...rest, riderShare: earned ?? riderShareFor(order) };
+}
 
 // ─── AVAILABLE ORDERS (awaiting a rider) ────────────────
 router.get(
@@ -82,7 +96,7 @@ router.get(
       select: ORDER_SELECT,
     });
 
-    res.json({ success: true, data: orders });
+    res.json({ success: true, data: orders.map((o) => forRider(o)) });
   })
 );
 
@@ -100,7 +114,7 @@ router.get(
       select: ORDER_SELECT,
     });
 
-    res.json({ success: true, data: orders });
+    res.json({ success: true, data: orders.map((o) => forRider(o)) });
   })
 );
 
@@ -147,7 +161,7 @@ router.post(
       data: { deliveryId: delivery.id },
     }).catch(() => {});
 
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: forRider(updated) });
   })
 );
 
@@ -170,9 +184,6 @@ router.post(
     res.json({ success: true, data: { declined: true } });
   })
 );
-
-// Rider keeps this share of each delivery's total fee.
-const COMMISSION_RATE = 0.8;
 
 // ─── ADVANCE ORDER STATUS ───────────────────────────────
 const NEXT_STATUS: Record<string, 'PICKED_UP' | 'IN_TRANSIT' | 'DELIVERED'> = {
@@ -208,18 +219,20 @@ router.post(
       select: ORDER_SELECT,
     });
 
+    let earned: number | undefined;
     if (expected === 'DELIVERED') {
       await prisma.riderProfile.update({
         where: { id: profile.id },
         data: { totalDeliveries: { increment: 1 } },
       });
-      // Record the rider's commission for this trip (idempotent on deliveryId).
-      const amount = Math.round((delivery.totalFee ?? 0) * COMMISSION_RATE);
-      await prisma.riderEarning.upsert({
+      // Record what the rider gets for this trip (idempotent on deliveryId).
+      const amount = riderShareOf(delivery.totalFee);
+      const earning = await prisma.riderEarning.upsert({
         where: { deliveryId: delivery.id },
         create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0 },
         update: {},
       });
+      earned = earning.amount;
       // First completed delivery for a referred customer or rider: both sides of that referral are rewarded.
       await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
       await maybeRewardReferral(req.user!.userId, 'RIDER');
@@ -233,7 +246,7 @@ router.post(
     };
     if (notif[expected]) emitNotification(delivery.customerId, { type: 'ORDER', ...notif[expected], data: { deliveryId: delivery.id } });
 
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: forRider(updated, earned) });
   })
 );
 
@@ -284,7 +297,7 @@ router.post(
       });
       emitDeliveryStatus(delivery.id, 'PICKED_UP');
       emitNotification(delivery.customerId, { type: 'ORDER', title: 'Package Picked Up', body: 'Your package has been picked up and is on its way.', data: { deliveryId: delivery.id } });
-      return res.json({ success: true, data: updated });
+      return res.json({ success: true, data: forRider(updated) });
     }
 
     // ── Dropoff leg: verify the dropoff code → DELIVERED ──
@@ -302,8 +315,8 @@ router.post(
     });
 
     await prisma.riderProfile.update({ where: { id: profile.id }, data: { totalDeliveries: { increment: 1 } } });
-    const amount = Math.round((delivery.totalFee ?? 0) * COMMISSION_RATE);
-    await prisma.riderEarning.upsert({
+    const amount = riderShareOf(delivery.totalFee);
+    const earning = await prisma.riderEarning.upsert({
       where: { deliveryId: delivery.id },
       create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0 },
       update: {},
@@ -314,7 +327,7 @@ router.post(
     emitDeliveryStatus(delivery.id, 'DELIVERED');
     emitNotification(delivery.customerId, { type: 'ORDER', title: 'Delivered', body: 'Your package has been delivered successfully.', data: { deliveryId: delivery.id } });
 
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: forRider(updated, earning.amount) });
   })
 );
 

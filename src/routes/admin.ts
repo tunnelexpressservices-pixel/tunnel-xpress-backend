@@ -6,12 +6,11 @@ import { authenticate, requireRole } from '../middleware/auth';
 import { emitDeliveryStatus, emitNotification, emitSupportMessage, isUserInRoom } from '../socket';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentCheck';
+import { config } from '../config';
+import { riderShareFor, riderShareOf } from '../lib/commission';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
-
-// Rider's share of an order; the platform keeps the rest.
-const COMMISSION_RATE = 0.8;
 
 const ACTIVE_STATUSES = ['RIDER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT'] as const;
 
@@ -580,11 +579,15 @@ router.patch(
 router.get(
   '/revenue',
   asyncHandler(async (_req: Request, res: Response) => {
-    const [agg, recentDelivered, pendingEarnings, list] = await Promise.all([
+    // The split of each order is what was recorded for the rider when it was delivered, so orders from
+    // before a commission change keep the split they really had.
+    const [agg, recordedShare, unrecorded, recentDelivered, pendingEarnings, list] = await Promise.all([
       prisma.delivery.aggregate({ where: { status: 'DELIVERED' }, _sum: { totalFee: true } }),
+      prisma.riderEarning.aggregate({ where: { delivery: { status: 'DELIVERED' } }, _sum: { amount: true } }),
+      prisma.delivery.aggregate({ where: { status: 'DELIVERED', riderEarning: { is: null } }, _sum: { totalFee: true } }),
       prisma.delivery.findMany({
         where: { status: 'DELIVERED', deliveredAt: { gte: SIXTY_DAYS_AGO() } },
-        select: { deliveredAt: true, totalFee: true },
+        select: { deliveredAt: true, totalFee: true, riderEarning: { select: { amount: true } } },
       }),
       prisma.riderEarning.aggregate({ where: { status: 'PENDING' }, _sum: { amount: true } }),
       prisma.delivery.findMany({
@@ -594,20 +597,23 @@ router.get(
         include: {
           customer: { select: { firstName: true, lastName: true } },
           rider: { include: { user: { select: { firstName: true, lastName: true } } } },
+          riderEarning: { select: { amount: true } },
         },
       }),
     ]);
 
     const totalRevenue = agg._sum.totalFee || 0;
-    const platformFees = Math.round(totalRevenue * (1 - COMMISSION_RATE));
-    const riderShare = Math.round(totalRevenue * COMMISSION_RATE);
+    const riderShare = Math.round((recordedShare._sum.amount || 0) + riderShareOf(unrecorded._sum.totalFee));
+    const platformFees = Math.round(totalRevenue - riderShare);
     const revRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: d.totalFee || 0 }));
-    const feeRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: (d.totalFee || 0) * (1 - COMMISSION_RATE) }));
-    const riderRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: (d.totalFee || 0) * COMMISSION_RATE }));
+    const feeRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: (d.totalFee || 0) - riderShareFor(d) }));
+    const riderRows = recentDelivered.map((d) => ({ at: d.deliveredAt as Date, amount: riderShareFor(d) }));
 
     res.json({
       success: true,
       data: {
+        // Today's commission, for labels. Older orders may have been split at an earlier rate.
+        commissionPercent: config.commissionPercent,
         stats: {
           totalRevenue: bucketize(revRows, totalRevenue),
           platformFees: bucketize(feeRows, platformFees),
@@ -623,9 +629,9 @@ router.get(
           customer: fullName(d.customer),
           rider: fullName(d.rider?.user),
           orderTotal: d.totalFee,
-          platformFee: Math.round((d.totalFee || 0) * (1 - COMMISSION_RATE)),
-          riderShare: Math.round((d.totalFee || 0) * COMMISSION_RATE),
-          netRevenue: Math.round((d.totalFee || 0) * (1 - COMMISSION_RATE)),
+          platformFee: Math.round((d.totalFee || 0) - riderShareFor(d)),
+          riderShare: Math.round(riderShareFor(d)),
+          netRevenue: Math.round((d.totalFee || 0) - riderShareFor(d)),
           date: d.deliveredAt ?? d.createdAt,
         })),
       },
