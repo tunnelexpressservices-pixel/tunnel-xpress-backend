@@ -33,7 +33,8 @@ const fileFilter = (_req: any, file: Express.Multer.File, cb: multer.FileFilterC
 const upload = multer({
   storage: multer.memoryStorage(),
   fileFilter,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max
+  // Phone cameras often produce 2-3 MB and some well over 5 MB. 10 MB is the most our image storage takes.
+  limits: { fileSize: 10 * 1024 * 1024 },
 });
 
 /** Upload a buffer to Cloudinary, resolving to its secure (https) URL. */
