@@ -162,9 +162,14 @@ router.get(
       take: 50,
     });
 
+    // A distance is only given from a position reported in the last few minutes. An old position
+    // says where the rider once was, and showing it as "2 km away" sends the wrong rider. (The rider
+    // app does not report positions yet, so until it does every distance is unknown.)
+    const FRESH_FOR = 15 * 60_000;
     const withDistance = riders.map((r) => {
       let distanceKm: number | null = null;
-      if (delivery && r.currentLat != null && r.currentLng != null) {
+      const fresh = r.lastLocationAt != null && Date.now() - r.lastLocationAt.getTime() < FRESH_FOR;
+      if (delivery && fresh && r.currentLat != null && r.currentLng != null) {
         const dLat = ((r.currentLat - delivery.pickupLat) * Math.PI) / 180;
         const dLng = ((r.currentLng - delivery.pickupLng) * Math.PI) / 180;
         const a =
