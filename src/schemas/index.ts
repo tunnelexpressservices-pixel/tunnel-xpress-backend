@@ -211,6 +211,13 @@ export const reviewVerificationSchema = z.object({
   reason: z.string().optional(),
 });
 
+/** A rider's position as the app reports it. `accuracy` is the phone's own estimate, in metres. */
+export const riderLocationSchema = z.object({
+  lat: z.number().finite().min(-90).max(90),
+  lng: z.number().finite().min(-180).max(180),
+  accuracy: z.number().finite().min(0).nullish(),
+});
+
 export const rateCustomerSchema = z.object({
   score: z.number().int().min(1).max(5),
   comment: z.string().optional(),

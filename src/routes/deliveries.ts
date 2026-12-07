@@ -10,6 +10,7 @@ import { calculateDeliveryFee, estimateDeliveryTime, haversineDistance } from '.
 import { emitDeliveryMessage, emitNotification, isUserInRoom } from '../socket';
 import { submitRating } from '../lib/ratings';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
+import { MAP_FRESH_FOR, isOnDelivery, positionOf } from '../lib/riderPosition';
 import { z } from 'zod';
 
 const router = Router();
@@ -237,6 +238,13 @@ router.get(
       throw new AppError('Not authorized', 403);
     }
 
+    // Where the rider is belongs on the live map of a delivery in progress (GET /:id/tracking),
+    // never on an order's details: a customer must not be able to look up a rider afterwards.
+    if (delivery.rider) {
+      delivery.rider.currentLat = null;
+      delivery.rider.currentLng = null;
+    }
+
     res.json({ success: true, data: delivery });
   })
 );
@@ -342,6 +350,7 @@ router.get(
           select: {
             currentLat: true,
             currentLng: true,
+            lastLocationAt: true,
             vehicleType: true,
             avgRating: true,
             totalDeliveries: true,
@@ -354,9 +363,31 @@ router.get(
 
     if (!delivery) throw new AppError('Delivery not found', 404);
 
+    // Only the people on this delivery (and admins) may follow it: it carries phone numbers and,
+    // while it is under way, where the rider is.
+    const viewer = req.user!;
+    const isCustomer = delivery.customer?.id === viewer.userId;
+    const isRider = delivery.rider?.user?.id === viewer.userId;
+    if (!isCustomer && !isRider && viewer.role !== 'ADMIN') throw new AppError('Not authorized', 403);
+
+    // The rider's position is given only while the delivery is under way and only if their app
+    // reported it in the last few minutes. Once the package is delivered the customer no longer
+    // sees where the rider is.
+    const at = isOnDelivery(delivery.status) ? positionOf(delivery.rider, MAP_FRESH_FOR) : null;
+    const { rider, ...rest } = delivery;
+    const data: any = {
+      ...rest,
+      // Read by app versions before 1.1.15, which drew a "You" pin there. Always empty now.
+      liveRiderLat: null,
+      liveRiderLng: null,
+      riderPosition: at ? { lat: at.lat, lng: at.lng, at: at.at } : null,
+      rider: rider
+        ? { ...rider, currentLat: null, currentLng: null, lastLocationAt: undefined }
+        : null,
+    };
+
     // The dropoff code is for the customer's eyes only (they read it to the rider).
-    const data: any = delivery;
-    if (delivery.customer?.id !== req.user!.userId) { data.dropoffCode = null; data.pickupCode = null; }
+    if (!isCustomer) { data.dropoffCode = null; data.pickupCode = null; }
 
     res.json({ success: true, data });
   })

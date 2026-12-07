@@ -1,11 +1,12 @@
 import { Router, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { validate } from '../middleware/validate';
-import { submitVerificationSchema, reviewVerificationSchema, payoutAccountSchema, rateCustomerSchema } from '../schemas';
+import { submitVerificationSchema, reviewVerificationSchema, payoutAccountSchema, rateCustomerSchema, riderLocationSchema } from '../schemas';
 import { config } from '../config';
 import { generateCode } from '../lib/generators';
 import { maybeRewardReferral } from '../lib/referralReward';
@@ -15,6 +16,7 @@ import { emitDeliveryStatus, emitNotification, notifyAdmins } from '../socket';
 import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
 import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { riderShareFor, riderShareOf } from '../lib/commission';
+import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace } from '../lib/riderPosition';
 
 const router = Router();
 
@@ -499,12 +501,66 @@ router.patch(
     if (!profile) throw new AppError('Not a rider account', 403);
     const online = req.body?.online === true || req.body?.availability === 'ONLINE';
     if (online && !profile.isApproved) throw new AppError(NOT_APPROVED, 403);
+    // Going offline means "stop following me": the position is deleted, not left to go stale. The
+    // one exception is a rider in the middle of a delivery, whose customer is still watching the map.
+    const forget = !online && !(await hasActiveDelivery(profile.id));
     const updated = await prisma.riderProfile.update({
       where: { id: profile.id },
-      data: { availability: online ? 'ONLINE' : 'OFFLINE' },
+      data: {
+        availability: online ? 'ONLINE' : 'OFFLINE',
+        ...(forget ? { currentLat: null, currentLng: null, lastLocationAt: null } : {}),
+      },
       select: { availability: true },
     });
     res.json({ success: true, data: { availability: updated.availability, online: updated.availability === 'ONLINE' } });
+  })
+);
+
+// ─── POSITION (sent by the rider's app) ─────────────────
+// The app sends this while the rider is online or on a delivery and has the app open. It is what
+// the admin console's "X km from pickup", the ranking of riders for a new order and the customer's
+// live map are built on (see lib/riderPosition.ts). A rider can only ever report their own position:
+// it is written to the profile of whoever the sign-in token belongs to.
+//
+// `stored: false` is a normal answer, not an error. `reason: 'offline'` tells the app to stop sending.
+const locationLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 30, // per rider. The app sends at most one every 10 seconds.
+  keyGenerator: (req) => req.user!.userId,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many position updates. Please slow down.' },
+});
+
+async function hasActiveDelivery(riderId: string): Promise<boolean> {
+  return (await prisma.delivery.count({ where: { riderId, status: { in: [...ON_DELIVERY] } } })) > 0;
+}
+
+router.post(
+  '/location',
+  locationLimiter,
+  validate(riderLocationSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const profile = await getRiderProfile(req.user!.userId);
+    if (!profile) throw new AppError('Not a rider account', 403);
+    const { lat, lng, accuracy } = req.body as { lat: number; lng: number; accuracy?: number | null };
+
+    const onDelivery = await hasActiveDelivery(profile.id);
+    const answer = (stored: boolean, reason?: 'offline' | 'no_fix' | 'inaccurate' | 'too_soon') =>
+      res.json({ success: true, data: { stored, ...(reason ? { reason } : {}), onDelivery } });
+
+    // An offline rider has said "not now", so nothing is kept, whatever the app sends.
+    if (!profile.isApproved || (profile.availability === 'OFFLINE' && !onDelivery)) return answer(false, 'offline');
+    if (!isRealPlace(lat, lng)) return answer(false, 'no_fix');
+    if (accuracy != null && accuracy > WORST_ACCURACY_M) return answer(false, 'inaccurate');
+    if (profile.lastLocationAt && Date.now() - profile.lastLocationAt.getTime() < MIN_GAP_MS) return answer(false, 'too_soon');
+
+    await prisma.riderProfile.update({
+      where: { id: profile.id },
+      data: { currentLat: lat, currentLng: lng, lastLocationAt: new Date() },
+      select: { id: true },
+    });
+    answer(true);
   })
 );
 

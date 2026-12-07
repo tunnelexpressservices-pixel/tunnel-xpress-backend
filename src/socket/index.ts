@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import prisma from '../lib/prisma';
 import { AuthPayload } from '../middleware/auth';
+import { DISTANCE_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
 
 let io: SocketIOServer;
 
@@ -139,8 +140,8 @@ export function initializeSocketIO(httpServer: HttpServer) {
     // Riders accept orders, move them along and go online through the API (routes/riders.ts), where
     // approval, ownership and the hand-off codes are checked. There are deliberately no socket
     // commands for any of that: the ones that used to be here skipped those checks, and no app
-    // version ever sent them. (That included the rider's live position, which the app does not send
-    // yet. When it does, it must only be accepted for an order assigned to that rider.)
+    // version ever sent them. The rider's position also comes in through the API (POST
+    // /riders/location), never through a socket.
 
     // ─── DISCONNECT ──────────────────────────────────
     socket.on('disconnect', () => {
@@ -230,8 +231,8 @@ export async function notifyAdmins(notification: { type: string; title: string; 
 
 // ─── RIDER MATCHING: notify available riders of a new job ───────
 // Persists a notification per eligible rider (so it shows in the bell + list)
-// AND emits it in real time. Riders without a known location still get notified;
-// when location is known we rank closest-first.
+// AND emits it in real time. Riders whose position we do not know (or only know from a while ago)
+// still get notified; the ones we can place are ranked closest-first.
 
 export async function notifyRidersOfNewDelivery(deliveryId: string) {
   const delivery = await prisma.delivery.findUnique({ where: { id: deliveryId } });
@@ -243,20 +244,17 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
       isApproved: true,
       vehicleType: delivery.riderType,
     },
-    select: { id: true, userId: true, currentLat: true, currentLng: true },
+    select: { id: true, userId: true, currentLat: true, currentLng: true, lastLocationAt: true },
     take: 50,
   });
 
   const declined = new Set(delivery.declinedRiderIds ?? []);
   const ranked = riders
     .filter((r) => !declined.has(r.id))
-    .map((r) => ({
-      r,
-      dist:
-        r.currentLat != null && r.currentLng != null
-          ? Math.hypot(r.currentLat - delivery.pickupLat, r.currentLng - delivery.pickupLng)
-          : Number.POSITIVE_INFINITY,
-    }))
+    .map((r) => {
+      const at = positionOf(r, DISTANCE_FRESH_FOR);
+      return { r, dist: at ? kmBetween(at, delivery.pickupLat, delivery.pickupLng) : Number.POSITIVE_INFINITY };
+    })
     .sort((a, b) => a.dist - b.dist)
     .slice(0, 10);
 

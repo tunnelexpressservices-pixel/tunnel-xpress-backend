@@ -8,6 +8,7 @@ import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentCheck';
 import { config } from '../config';
 import { earlierShareOf, riderShareFor } from '../lib/commission';
+import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -162,27 +163,17 @@ router.get(
       take: 50,
     });
 
-    // A distance is only given from a position reported in the last few minutes. An old position
-    // says where the rider once was, and showing it as "2 km away" sends the wrong rider. (The rider
-    // app does not report positions yet, so until it does every distance is unknown.)
-    const FRESH_FOR = 15 * 60_000;
+    // A distance is only given from a position the rider's app reported in the last few minutes
+    // (lib/riderPosition.ts). Riders on an app older than 1.1.15, with the app closed or with
+    // location switched off have no such position, and are listed as "distance not known".
     const withDistance = riders.map((r) => {
-      let distanceKm: number | null = null;
-      const fresh = r.lastLocationAt != null && Date.now() - r.lastLocationAt.getTime() < FRESH_FOR;
-      if (delivery && fresh && r.currentLat != null && r.currentLng != null) {
-        const dLat = ((r.currentLat - delivery.pickupLat) * Math.PI) / 180;
-        const dLng = ((r.currentLng - delivery.pickupLng) * Math.PI) / 180;
-        const a =
-          Math.sin(dLat / 2) ** 2 +
-          Math.cos((delivery.pickupLat * Math.PI) / 180) *
-            Math.cos((r.currentLat * Math.PI) / 180) *
-            Math.sin(dLng / 2) ** 2;
-        distanceKm = Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 10) / 10;
-      }
+      const at = positionOf(r, DISTANCE_FRESH_FOR);
+      const distanceKm = delivery && at ? kmBetween(at, delivery.pickupLat, delivery.pickupLng) : null;
       return {
         riderId: r.id,
         name: fullName(r.user),
         distanceKm,
+        positionAt: at ? at.at : null,
         availability: r.availability,
         rating: r.avgRating,
         ratingCount: r.ratingCount,
@@ -1003,7 +994,10 @@ router.get(
     res.json({
       success: true,
       data: {
-        liveOrders: liveOrders.map((d) => ({
+        liveOrders: liveOrders.map((d) => {
+          // Where the rider really is, if their app told us in the last few minutes.
+          const at = positionOf(d.rider, MAP_FRESH_FOR);
+          return {
           id: d.id,
           orderTag: d.orderTag,
           customer: fullName(d.customer),
@@ -1016,12 +1010,14 @@ router.get(
           pickupLng: d.pickupLng,
           dropoffLat: d.dropoffLat,
           dropoffLng: d.dropoffLng,
-          liveRiderLat: d.liveRiderLat,
-          liveRiderLng: d.liveRiderLng,
+          liveRiderLat: at ? at.lat : null,
+          liveRiderLng: at ? at.lng : null,
+          riderSeenAt: at ? at.at : null,
           pickedUpAt: d.pickedUpAt,
           etaMinutes: d.estimatedMinutes,
           status: d.status,
-        })),
+          };
+        }),
         issues: issues.map((t) => ({
           id: t.id,
           ref: `#TX-${t.id.slice(0, 5).toUpperCase()}`,

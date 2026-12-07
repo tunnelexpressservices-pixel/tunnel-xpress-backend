@@ -43,6 +43,10 @@ app.set('trust proxy', 1);
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 600, // per client IP — the app polls tracking/notifications frequently
+  // Riders' position updates are frequent and many riders share one mobile-network address, so they
+  // have their own limit per rider (routes/riders.ts) and must not use up the budget that signing in
+  // or accepting an order needs.
+  skip: (req) => req.method === 'POST' && req.originalUrl.split('?')[0] === '/api/riders/location',
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests, please try again later.' },
