@@ -6,11 +6,28 @@ import prisma from './lib/prisma';
 import { runDataFixes } from './lib/dataFixes';
 import { checkWaitingRiders } from './lib/documentCheck';
 import { startWithdrawalChecks } from './lib/withdrawals';
+import { onSchemaRepaired } from './lib/schemaGuard';
+import { notifyAdmins } from './socket';
 
 const server = http.createServer(app);
 
 // Initialize Socket.IO for real-time features
 initializeSocketIO(server);
+
+// When missing parts of the database have been put back (lib/schemaGuard): the document check
+// results were in the lost columns, so they are built again, and the admins are told (at most
+// once every six hours).
+let adminsToldAt = 0;
+onSchemaRepaired(() => {
+  setTimeout(checkWaitingRiders, 5_000).unref();
+  if (Date.now() - adminsToldAt < 6 * 3_600_000) return;
+  adminsToldAt = Date.now();
+  void notifyAdmins({
+    type: 'SYSTEM',
+    title: 'The database was repaired automatically',
+    body: 'Parts of the database had gone missing and were put back within seconds. Requests made just before that may have failed, and document check results are being rebuilt. The usual cause is the old server (tunnel-express-api.onrender.com) waking up: it is still connected to this database. Delete that service on Render to stop it.',
+  }).catch((err) => console.error('[schema] could not tell the admins:', (err as Error).message));
+});
 
 // Ensure uploads directory exists
 import fs from 'fs';
