@@ -408,6 +408,7 @@ router.get(
         estimatedMinutes: true,
         orderTag: true,
         packageName: true,
+        packageImageUrl: true,
         pickupContactPhone: true,
         dropoffContactPhone: true,
         assignedAt: true,
