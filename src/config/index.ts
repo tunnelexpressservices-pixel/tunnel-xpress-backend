@@ -62,6 +62,17 @@ export const config = {
     autoSendBackLimit: 2,
   },
 
+  // When the customer pays. On (the default): orders from app 1.1.16 and later go to riders first and
+  // the customer pays once a rider has accepted (lib/orderPayment.ts). PAY_AFTER_RIDER=off makes every
+  // order pay first again, with no app release. Older app versions always pay first.
+  payAfterRider: {
+    enabled: process.env.PAY_AFTER_RIDER !== 'off',
+    // Minutes the customer has to pay once a rider has accepted, before the rider is let go.
+    windowMinutes: wholeNumber('PAY_WINDOW_MINUTES', 10, 2, 60),
+    // Minutes an unpaid order looks for a rider before it is closed (nothing was charged).
+    findRiderMinutes: wholeNumber('FIND_RIDER_MINUTES', 30, 5, 24 * 60),
+  },
+
   // The company's cut of each delivery fee, in percent; the rider keeps the rest. It applies to deliveries
   // completed from now on: what a rider earned on an earlier delivery is recorded and never recalculated.
   commissionPercent: wholeNumber('COMMISSION_PERCENT', 10, 0, 50),

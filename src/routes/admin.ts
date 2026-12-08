@@ -9,6 +9,7 @@ import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentC
 import { config } from '../config';
 import { earlierShareOf, riderShareFor } from '../lib/commission';
 import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
+import { UNPAID, assignRider, payFacts } from '../lib/orderPayment';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -101,7 +102,7 @@ router.get(
         where: { status: 'FINDING_RIDER', riderId: null },
         orderBy: { createdAt: 'asc' },
         take: 10,
-        include: { customer: { select: { firstName: true, lastName: true } } },
+        include: { customer: { select: { firstName: true, lastName: true } }, payment: { select: { status: true, metadata: true } } },
       }),
       prisma.delivery.count({ where: { status: 'FINDING_RIDER' } }),
       prisma.riderProfile.count({ where: { availability: 'ONLINE', isApproved: true } }),
@@ -114,6 +115,7 @@ router.get(
         include: {
           customer: { select: { firstName: true, lastName: true } },
           rider: { include: { user: { select: { firstName: true, lastName: true } } } },
+          payment: { select: { status: true, metadata: true } },
         },
       }),
     ]);
@@ -129,6 +131,8 @@ router.get(
           distanceKm: d.distanceKm,
           requestedAt: d.createdAt,
           priority: d.createdAt < tenMinAgo ? 'Urgent' : 'Waiting',
+          // false: the customer pays once a rider has accepted (nothing has been charged yet)
+          paid: payFacts(d).paid,
         })),
         counts: { pending, available: availableRiders, active, delayed },
         liveDeliveries: live.map((d) => ({
@@ -141,6 +145,7 @@ router.get(
           dropoff: d.dropoffAddress,
           status: d.status,
           etaMinutes: d.estimatedMinutes,
+          awaitingPayment: payFacts(d).awaitingPayment,
         })),
       },
     });
@@ -199,44 +204,14 @@ router.post(
     const { deliveryId, riderId } = req.body as { deliveryId?: string; riderId?: string };
     if (!deliveryId || !riderId) throw new AppError('deliveryId and riderId are required', 400);
 
-    const [delivery, rider] = await Promise.all([
-      prisma.delivery.findUnique({ where: { id: deliveryId } }),
-      prisma.riderProfile.findUnique({ where: { id: riderId }, include: { user: true } }),
-    ]);
-    if (!delivery) throw new AppError('Order not found', 404);
+    const rider = await prisma.riderProfile.findUnique({ where: { id: riderId }, include: { user: true } });
     if (!rider) throw new AppError('Rider not found', 404);
-    if (delivery.riderId) throw new AppError('This order already has a rider', 409);
-    if (!['FINDING_RIDER', 'PAID'].includes(delivery.status)) {
-      throw new AppError('This order is not awaiting a rider', 400);
-    }
 
-    const gen = () => String(Math.floor(1000 + Math.random() * 9000));
-    const updated = await prisma.delivery.update({
-      where: { id: delivery.id },
-      data: {
-        riderId: rider.id,
-        status: 'RIDER_ASSIGNED',
-        assignedAt: new Date(),
-        ...(delivery.dropoffCode ? {} : { dropoffCode: gen() }),
-        ...(delivery.pickupCode ? {} : { pickupCode: gen() }),
-      },
-    });
+    // Shared with a rider accepting the order themselves (lib/orderPayment.ts). If the customer has
+    // not paid yet, the rider is told to wait and the customer is asked to pay.
+    const { awaitingPayment } = await assignRider(deliveryId, { id: rider.id, userId: rider.userId, name: fullName(rider.user) }, 'admin');
 
-    emitDeliveryStatus(delivery.id, 'RIDER_ASSIGNED');
-    emitNotification(delivery.customerId, {
-      type: 'RIDER',
-      title: 'Rider Assigned',
-      body: `${fullName(rider.user)} has been assigned to your order and is on the way.`,
-      data: { deliveryId: delivery.id },
-    });
-    emitNotification(rider.userId, {
-      type: 'ORDER',
-      title: 'New delivery assigned',
-      body: `${delivery.packageName || 'A package'} · ${delivery.pickupAddress} → ${delivery.dropoffAddress}`,
-      data: { deliveryId: delivery.id },
-    });
-
-    res.json({ success: true, data: { id: updated.id, status: updated.status, rider: fullName(rider.user) } });
+    res.json({ success: true, data: { id: deliveryId, status: 'RIDER_ASSIGNED', rider: fullName(rider.user), awaitingPayment } });
   })
 );
 
@@ -260,6 +235,7 @@ router.get(
         include: {
           customer: { select: { firstName: true, lastName: true } },
           rider: { include: { user: { select: { firstName: true, lastName: true } } } },
+          payment: { select: { status: true, metadata: true } },
         },
       }),
     ]);
@@ -288,6 +264,9 @@ router.get(
           status: d.status,
           createdAt: d.createdAt,
           etaMinutes: d.estimatedMinutes,
+          // `paid: false` on an order that is still open means nothing has been charged for it yet.
+          paid: payFacts(d).paid,
+          awaitingPayment: payFacts(d).awaitingPayment,
         })),
       },
     });
@@ -315,7 +294,8 @@ router.get(
         take: 50,
         include: {
           deliveries: {
-            where: { status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] } },
+            // Not orders still to be paid for: they are not spend.
+            where: { status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] }, NOT: UNPAID },
             select: { totalFee: true, createdAt: true },
             orderBy: { createdAt: 'desc' },
           },
@@ -1036,7 +1016,8 @@ router.get(
     const sixMonthsAgo = dayStart(-183);
     const [recent, totalRiders, totalCustomers, totalDeliveries] = await Promise.all([
       prisma.delivery.findMany({
-        where: { createdAt: { gte: sixMonthsAgo }, status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] } },
+        // Not orders still to be paid for: the chart's revenue is money that came in.
+        where: { createdAt: { gte: sixMonthsAgo }, status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] }, NOT: UNPAID },
         select: { createdAt: true, totalFee: true, deliveredAt: true, status: true },
       }),
       prisma.riderProfile.count(),

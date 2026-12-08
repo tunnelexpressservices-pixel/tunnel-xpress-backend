@@ -271,7 +271,7 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
     });
   }
 
-  // The admin console also needs to know a paid order is waiting for a rider.
+  // The admin console also needs to know an order is waiting for a rider.
   await notifyAdmins({
     type: 'ORDER',
     title: 'New Order Created',

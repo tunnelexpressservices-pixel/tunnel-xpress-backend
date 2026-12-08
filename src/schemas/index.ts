@@ -100,6 +100,12 @@ export const createDeliverySchema = z.object({
   specialInstructions: z.string().optional(),
 
   couponCode: z.string().optional(),
+
+  // Sent by app 1.1.16 and later: "look for a rider first, I pay once one has accepted".
+  // The server decides (PAY_AFTER_RIDER); the order it returns says which way it went.
+  payAfterRider: z.boolean().optional(),
+  // How the customer means to pay, when they have already chosen. Can still be changed at payment.
+  paymentMethod: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET']).optional(),
 });
 
 export const rateDeliverySchema = z.object({

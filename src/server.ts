@@ -6,6 +6,7 @@ import prisma from './lib/prisma';
 import { runDataFixes } from './lib/dataFixes';
 import { checkWaitingRiders } from './lib/documentCheck';
 import { startWithdrawalChecks } from './lib/withdrawals';
+import { startOrderPaymentChecks } from './lib/orderPayment';
 import { onSchemaRepaired } from './lib/schemaGuard';
 import { notifyAdmins } from './socket';
 
@@ -48,6 +49,9 @@ async function main() {
     setTimeout(checkWaitingRiders, 30_000).unref();
     // Rider withdrawals that have no final answer from Paystack yet are followed up every few minutes.
     startWithdrawalChecks();
+    // Riders waiting for a customer's payment are let go after the time allowed, and unpaid orders
+    // nobody took are closed.
+    startOrderPaymentChecks();
 
     server.listen(config.port, () => {
       console.log(`✓ Server running on port ${config.port}`);

@@ -12,11 +12,12 @@ import { generateCode } from '../lib/generators';
 import { maybeRewardReferral } from '../lib/referralReward';
 import { submitRating } from '../lib/ratings';
 import { queueDocumentCheck } from '../lib/documentCheck';
-import { emitDeliveryStatus, emitNotification, notifyAdmins } from '../socket';
+import { emitDeliveryStatus, emitNotification } from '../socket';
 import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
 import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { riderShareFor, riderShareOf } from '../lib/commission';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace } from '../lib/riderPosition';
+import { isUnpaid, assignRider, isAwaitingPayment, payFacts } from '../lib/orderPayment';
 
 const router = Router();
 
@@ -66,6 +67,9 @@ const ORDER_SELECT = {
   customer: { select: { firstName: true, lastName: true, phone: true, avatarUrl: true } },
   // Read only to work out `riderShare`; not sent to the app as it is.
   riderEarning: { select: { amount: true } },
+  // Read only to work out where the payment stands; sent as `paid`, `awaitingPayment`, `payBy`.
+  paidAt: true,
+  payment: { select: { status: true, metadata: true } },
 } as const;
 
 type OrderRow = Prisma.DeliveryGetPayload<{ select: typeof ORDER_SELECT }>;
@@ -75,9 +79,17 @@ type OrderRow = Prisma.DeliveryGetPayload<{ select: typeof ORDER_SELECT }>;
  * has to know the commission: the recorded earning once delivered, today's commission before that.
  */
 function forRider(order: OrderRow, earned?: number) {
-  const { riderEarning, ...rest } = order;
-  return { ...rest, riderShare: earned ?? riderShareFor(order) };
+  const { riderEarning, payment, paidAt, ...rest } = order;
+  // Until the order is paid for nobody is given anybody's number: the rider has not set off, and the
+  // customer's rider is likewise shown without one (routes/deliveries.ts). They can use the in-app chat.
+  const shown = isUnpaid(order)
+    ? { ...rest, pickupContactPhone: null, dropoffContactPhone: null, customer: rest.customer ? { ...rest.customer, phone: null } : rest.customer }
+    : rest;
+  return { ...shown, riderShare: earned ?? riderShareFor(order), ...payFacts(order) };
 }
+
+/** Said to a rider who tries to move an order on before the customer has paid for it. */
+const NOT_PAID_YET = 'The customer has not paid for this order yet. Please wait: we will notify you as soon as the payment is in.';
 
 // ─── AVAILABLE ORDERS (awaiting a rider) ────────────────
 router.get(
@@ -129,41 +141,14 @@ router.post(
 
     if (!profile.isApproved) throw new AppError(NOT_APPROVED, 403);
 
-    const delivery = await prisma.delivery.findUnique({ where: { id: String(req.params.id) } });
-    if (!delivery) throw new AppError('Order not found', 404);
-    if (delivery.riderId) throw new AppError('This order has already been accepted', 409);
-    if (!['FINDING_RIDER', 'PAID'].includes(delivery.status)) {
-      throw new AppError('This order is not available to accept', 400);
-    }
+    // Shared with the admin's Assign Rider (lib/orderPayment.ts). On an order that is paid for after
+    // a rider accepts, the rider now waits for the customer's payment before setting off.
+    const user = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { firstName: true, lastName: true } });
+    const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || 'A rider';
+    await assignRider(String(req.params.id), { id: profile.id, userId: req.user!.userId, name }, 'rider');
 
-    const updated = await prisma.delivery.update({
-      where: { id: delivery.id },
-      data: {
-        riderId: profile.id,
-        status: 'RIDER_ASSIGNED',
-        assignedAt: new Date(),
-        // Backfill hand-off codes for orders created before codes existed.
-        ...(delivery.dropoffCode ? {} : { dropoffCode: generateCode() }),
-        ...(delivery.pickupCode ? {} : { pickupCode: generateCode() }),
-      },
-      select: ORDER_SELECT,
-    });
-
-    emitDeliveryStatus(delivery.id, 'RIDER_ASSIGNED');
-    emitNotification(delivery.customerId, {
-      type: 'RIDER',
-      title: 'Rider Assigned',
-      body: 'A rider has accepted your order and is on the way to pick it up.',
-      data: { deliveryId: delivery.id },
-    });
-    notifyAdmins({
-      type: 'RIDER',
-      title: 'Rider Assigned',
-      body: `A rider has been assigned to Order ${delivery.orderTag}`,
-      data: { deliveryId: delivery.id },
-    }).catch(() => {});
-
-    res.json({ success: true, data: forRider(updated) });
+    const updated = await prisma.delivery.findUnique({ where: { id: String(req.params.id) }, select: ORDER_SELECT });
+    res.json({ success: true, data: forRider(updated!) });
   })
 );
 
@@ -202,9 +187,13 @@ router.post(
 
     const target = req.body?.status as string | undefined;
 
-    const delivery = await prisma.delivery.findUnique({ where: { id: String(req.params.id) } });
+    const delivery = await prisma.delivery.findUnique({
+      where: { id: String(req.params.id) },
+      include: { payment: { select: { status: true, metadata: true } } },
+    });
     if (!delivery) throw new AppError('Order not found', 404);
     if (delivery.riderId !== profile.id) throw new AppError('This is not your order', 403);
+    if (isAwaitingPayment(delivery)) throw new AppError(NOT_PAID_YET, 409);
 
     // Allow an explicit target if it's the valid next step, else auto-advance.
     const expected = NEXT_STATUS[delivery.status];
@@ -280,9 +269,17 @@ router.post(
 
     const code = String(req.body?.code || '').trim();
     const stage = req.body?.stage === 'pickup' ? 'pickup' : 'dropoff';
-    const delivery = await prisma.delivery.findUnique({ where: { id: String(req.params.id) } });
+    const delivery = await prisma.delivery.findUnique({
+      where: { id: String(req.params.id) },
+      include: { payment: { select: { status: true, metadata: true } } },
+    });
     if (!delivery) throw new AppError('Order not found', 404);
     if (delivery.riderId !== profile.id) throw new AppError('This is not your order', 403);
+    if (isAwaitingPayment(delivery)) throw new AppError(NOT_PAID_YET, 409);
+    // An order that is no longer under way (cancelled, or handed back for payment) cannot be completed.
+    if (!['RIDER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'DELIVERED'].includes(delivery.status)) {
+      throw new AppError('This order is no longer active.', 400);
+    }
 
     // ── Pickup leg: verify the pickup code → PICKED_UP ──
     if (stage === 'pickup') {

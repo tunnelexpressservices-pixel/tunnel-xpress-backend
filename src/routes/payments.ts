@@ -8,36 +8,16 @@ import { validate } from '../middleware/validate';
 import { initPaymentSchema, verifyPaymentSchema } from '../schemas';
 import { config } from '../config';
 import { applyTransferStatus } from '../lib/withdrawals';
-import { emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
+import { FAKE_PAYMENTS, chargeAuthorization, chargeBankTransfer, initializePaystackTransaction, verifyPaystackTransaction } from '../lib/paystackCharges';
+import { isAwaitingPayment, isUnpaid, settlePaid } from '../lib/orderPayment';
+import { refundDeliveryPayment } from '../lib/refunds';
 
 const router = Router();
 
-// Fake mode: when no Paystack secret key is configured (or the value looks
-// like a placeholder), simulate successful payments end-to-end so the rest
-// of the flow can be tested without keys.
-const PAYSTACK_KEY = (config.paystack.secretKey || '').trim();
-const FAKE_PAYMENTS =
-  !PAYSTACK_KEY ||
-  PAYSTACK_KEY.includes('xxx') ||
-  PAYSTACK_KEY.toLowerCase() === 'sk_test_' ||
-  PAYSTACK_KEY.length < 20;
-if (FAKE_PAYMENTS) {
-  // eslint-disable-next-line no-console
-  console.warn('[payments] PAYSTACK_SECRET_KEY missing or placeholder — running in FAKE payment mode (all payments auto-succeed).');
-}
-
 router.use(authenticate);
 
-/** Paid order → rider pool: FINDING_RIDER + notify riders. Idempotent per call site. */
-async function releaseToRiders(deliveryId: string) {
-  const finding = await prisma.delivery.update({
-    where: { id: deliveryId },
-    data: { status: 'FINDING_RIDER', paidAt: new Date() },
-    select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true },
-  });
-  emitToRiders('rider:newDelivery', finding);
-  notifyRidersOfNewDelivery(finding.id).catch(() => {});
-}
+// What happens to the ORDER once its money is in (offered to riders, or the waiting rider told to
+// set off) is decided in one place: settlePaid() in lib/orderPayment.ts.
 
 // ─── INITIALIZE PAYMENT ─────────────────────────────────
 
@@ -49,13 +29,19 @@ router.post(
 
     const delivery = await prisma.delivery.findUnique({
       where: { id: deliveryId },
+      include: { payment: { select: { status: true, metadata: true } } },
     });
 
     if (!delivery) throw new AppError('Delivery not found', 404);
     if (delivery.customerId !== req.user!.userId) {
       throw new AppError('Not authorized', 403);
     }
-    if (delivery.status !== 'PENDING_PAYMENT') {
+    // Payable: an order that is paid before a rider is looked for, or one a rider has accepted and
+    // is waiting on (lib/orderPayment.ts).
+    if (delivery.status !== 'PENDING_PAYMENT' && !isAwaitingPayment(delivery)) {
+      if (delivery.status === 'FINDING_RIDER' && isUnpaid(delivery)) {
+        throw new AppError('No rider has accepted this order yet. You only pay once one has.', 400);
+      }
       throw new AppError('Delivery is not awaiting payment', 400);
     }
 
@@ -91,7 +77,11 @@ router.post(
         });
       });
       if (!paid) throw new AppError('Your coupon balance is not enough for this delivery. Please choose another payment method.', 400);
-      await releaseToRiders(deliveryId);
+      if ((await settlePaid(deliveryId)) === 'stray') {
+        // The order stopped waiting for money in the same moment (cancelled, say): give it straight back.
+        await refundDeliveryPayment(deliveryId);
+        throw new AppError('This order is no longer waiting for payment. Nothing was taken from your coupon balance.', 409);
+      }
       return res.json({ success: true, data: { payment: paid, requiresAction: false, reference } });
     }
 
@@ -116,15 +106,7 @@ router.post(
         },
       });
 
-      // Mark as paid and awaiting a rider. The rider app drives the rest of
-      // the lifecycle (accept → picked up → in transit → delivered).
-      const finding = await prisma.delivery.update({
-        where: { id: deliveryId },
-        data: { status: 'FINDING_RIDER', paidAt: new Date() },
-        select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true },
-      });
-      emitToRiders('rider:newDelivery', finding);
-      notifyRidersOfNewDelivery(finding.id).catch(() => {});
+      await settlePaid(deliveryId);
 
       return res.json({
         success: true,
@@ -173,14 +155,7 @@ router.post(
         },
       });
 
-      if (chargeResponse.success) {
-        await prisma.delivery.update({
-          where: { id: deliveryId },
-          data: { status: 'FINDING_RIDER', paidAt: new Date() },
-        });
-        emitToRiders('rider:newDelivery', { deliveryId });
-        notifyRidersOfNewDelivery(deliveryId).catch(() => {});
-      }
+      if (chargeResponse.success) await settlePaid(deliveryId);
 
       return res.json({
         success: chargeResponse.success,
@@ -297,7 +272,7 @@ router.post(
         where: { id: payment.id },
         data: { status: 'SUCCESS' },
       });
-      await releaseToRiders(payment.deliveryId);
+      await settlePaid(payment.deliveryId);
       return res.json({
         success: true,
         message: 'Payment verified successfully (fake mode)',
@@ -309,22 +284,12 @@ router.post(
     const verification = await verifyPaystackTransaction(reference);
 
     if (verification.status === 'success') {
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          status: 'SUCCESS',
-          paystackAuthCode: verification.authorization?.authorization_code,
-        },
+      // Only the first to see the success moves the order on (the webhook may be doing the same now).
+      const first = await prisma.payment.updateMany({
+        where: { id: payment.id, status: { in: ['PENDING', 'FAILED'] } },
+        data: { status: 'SUCCESS', paystackAuthCode: verification.authorization?.authorization_code },
       });
-
-      // Same lifecycle as fake mode: paid orders go straight to the rider pool.
-      const finding = await prisma.delivery.update({
-        where: { id: payment.deliveryId },
-        data: { status: 'FINDING_RIDER', paidAt: new Date() },
-        select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true },
-      });
-      emitToRiders('rider:newDelivery', finding);
-      notifyRidersOfNewDelivery(finding.id).catch(() => {});
+      if (first.count === 1) await settlePaid(payment.deliveryId);
 
       // Save card if reusable
       if (verification.authorization?.reusable && verification.authorization?.authorization_code) {
@@ -490,23 +455,10 @@ export async function handlePaystackWebhook(req: Request, res: Response) {
         // Only a payment that is still waiting is moved on, and only once. A repeat of this message, or
         // one that arrives after the app confirmed the payment or after a refund, changes nothing.
         const confirmed = await prisma.payment.updateMany({ where: { id: payment.id, status: 'PENDING' }, data: { status: 'SUCCESS' } });
-        if (confirmed.count === 1) {
-          const delivery = await prisma.delivery.findUnique({ where: { id: payment.deliveryId }, select: { status: true, orderTag: true } });
-          if (delivery?.status === 'PENDING_PAYMENT') {
-            // Same as /verify: paid orders go straight to the rider pool. Transfers
-            // often confirm here after the customer has closed the app.
-            await releaseToRiders(payment.deliveryId);
-          } else {
-            // The money came in for an order that is no longer waiting for it (cancelled, say).
-            // It is not sent to riders; a person decides about the refund.
-            await notifyAdmins({
-              type: 'PAYMENT',
-              title: 'Payment arrived for an order that is no longer waiting for it',
-              body: `Order ${delivery?.orderTag ?? payment.deliveryId} is ${delivery?.status ?? 'missing'}, but Paystack has just confirmed its payment of \u20A6${Math.round(payment.amount).toLocaleString('en-NG')} (${reference}). Check whether it needs a refund.`,
-              data: { deliveryId: payment.deliveryId },
-            });
-          }
-        }
+        // Paid orders go on from here exactly as after the app's own check. Transfers often confirm
+        // here after the customer has closed the app. Money for an order that is no longer waiting
+        // for it (cancelled, say) is reported to the admins; a person decides about the refund.
+        if (confirmed.count === 1) await settlePaid(payment.deliveryId);
       }
     } catch (e) {
       // Paystack sends the message again after a failure.
@@ -516,107 +468,6 @@ export async function handlePaystackWebhook(req: Request, res: Response) {
   }
 
   res.sendStatus(200);
-}
-
-// ─── PAYSTACK API HELPERS ───────────────────────────────
-
-async function initializePaystackTransaction(
-  email: string,
-  amountKobo: number,
-  reference: string,
-  metadata: Record<string, string>,
-  channels?: string[],
-) {
-  const response = await fetch('https://api.paystack.co/transaction/initialize', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${config.paystack.secretKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      email,
-      amount: amountKobo,
-      reference,
-      metadata,
-      currency: 'NGN',
-      ...(channels ? { channels } : {}),
-      // After paying, Paystack sends the user here — a small app page that
-      // closes the checkout tab; the original tab's polling completes the flow.
-      callback_url: process.env.PAYSTACK_CALLBACK_URL || 'https://tunnel-express.vercel.app/checkout-complete',
-    }),
-  });
-
-  const data: any = await response.json();
-  if (!data.status) throw new AppError('Failed to initialize payment', 502);
-  return data.data;
-}
-
-async function chargeBankTransfer(
-  email: string,
-  amountKobo: number,
-  reference: string,
-  metadata: Record<string, string>,
-) {
-  const response = await fetch('https://api.paystack.co/charge', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${config.paystack.secretKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      email,
-      amount: amountKobo,
-      reference,
-      metadata,
-      bank_transfer: { account_expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() },
-    }),
-  });
-  const data: any = await response.json();
-  if (!data.status || !data.data?.account_number) {
-    console.error('[payments] bank transfer charge failed:', response.status, data?.message);
-    throw new AppError('Could not set up the bank transfer. Please try again or pay by card.', 502);
-  }
-  return data.data;
-}
-
-async function verifyPaystackTransaction(reference: string) {
-  const response = await fetch(
-    `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-    {
-      headers: {
-        Authorization: `Bearer ${config.paystack.secretKey}`,
-      },
-    }
-  );
-
-  const data: any = await response.json();
-  if (!data.status) throw new AppError('Payment verification failed', 502);
-  return data.data;
-}
-
-async function chargeAuthorization(
-  authCode: string,
-  email: string,
-  amountKobo: number,
-  reference: string
-) {
-  const response = await fetch('https://api.paystack.co/transaction/charge_authorization', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${config.paystack.secretKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      authorization_code: authCode,
-      email,
-      amount: amountKobo,
-      reference,
-      currency: 'NGN',
-    }),
-  });
-
-  const data: any = await response.json();
-  return { success: data.data?.status === 'success', data: data.data };
 }
 
 export default router;

@@ -7,7 +7,9 @@ import { validate, validateQuery } from '../middleware/validate';
 import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema } from '../schemas';
 import { generateOrderTag, generateCode } from '../lib/generators';
 import { calculateDeliveryFee, estimateDeliveryTime, haversineDistance } from '../lib/pricing';
-import { emitDeliveryMessage, emitNotification, isUserInRoom } from '../socket';
+import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders, isUserInRoom, notifyRidersOfNewDelivery } from '../socket';
+import { AFTER_RIDER, BEFORE_RIDER, MAX_OPEN_UNPAID, UNPAID, isAwaitingPayment, isUnpaid, payFacts } from '../lib/orderPayment';
+import { config } from '../config';
 import { submitRating } from '../lib/ratings';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { MAP_FRESH_FOR, isOnDelivery, positionOf } from '../lib/riderPosition';
@@ -53,6 +55,10 @@ router.post(
         distanceKm: Math.round(distanceKm * 10) / 10,
         estimatedMinutes,
         ...fee,
+        // When this customer will be asked to pay, so the app can say so before the order is made.
+        payTiming: config.payAfterRider.enabled ? AFTER_RIDER : BEFORE_RIDER,
+        payWindowMinutes: config.payAfterRider.windowMinutes,
+        findRiderMinutes: config.payAfterRider.findRiderMinutes,
       },
     });
   })
@@ -85,6 +91,19 @@ router.post(
     const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
     const estimatedMinutes = estimateDeliveryTime(distanceKm);
 
+    // Rider first, then pay: only when the app asks for it (1.1.16 and later) and it is switched on.
+    // Such an order costs nothing to make and calls riders at once, so one customer may only have
+    // a few of them open.
+    const riderFirst = config.payAfterRider.enabled && data.payAfterRider === true;
+    if (riderFirst) {
+      const open = await prisma.delivery.count({
+        where: { ...UNPAID, customerId, status: { in: ['FINDING_RIDER', 'RIDER_ASSIGNED'] } },
+      });
+      if (open >= MAX_OPEN_UNPAID) {
+        throw new AppError(`You already have ${open} orders waiting for a rider or for payment. Please finish or cancel one before making another.`, 429);
+      }
+    }
+
     // Apply coupon if provided
     let couponId: string | undefined;
     let discountAmount = 0;
@@ -116,7 +135,7 @@ router.post(
       data: {
         orderTag,
         customerId,
-        status: 'PENDING_PAYMENT',
+        status: riderFirst ? 'FINDING_RIDER' : 'PENDING_PAYMENT',
         pickupAddress: data.pickupAddress,
         pickupLat: data.pickupLat,
         pickupLng: data.pickupLng,
@@ -144,12 +163,37 @@ router.post(
         estimatedMinutes,
         pickupCode: generateCode(),
         dropoffCode: generateCode(),
+        // The mark of a rider-first order: its payment record exists from the start, still to be paid.
+        ...(riderFirst
+          ? {
+              payment: {
+                create: {
+                  userId: customerId,
+                  amount: fee.totalFee - discountAmount,
+                  method: data.paymentMethod ?? 'CARD',
+                  status: 'PENDING',
+                  metadata: { timing: AFTER_RIDER },
+                },
+              },
+            }
+          : {}),
       },
+      include: { payment: { select: { status: true, metadata: true } } },
     });
 
+    if (riderFirst) {
+      // Riders are called now; the customer pays when one of them has accepted.
+      emitToRiders('rider:newDelivery', {
+        id: delivery.id, orderTag: delivery.orderTag, pickupAddress: delivery.pickupAddress, dropoffAddress: delivery.dropoffAddress,
+        totalFee: delivery.totalFee, distanceKm: delivery.distanceKm, packageName: delivery.packageName, riderType: delivery.riderType,
+      });
+      notifyRidersOfNewDelivery(delivery.id).catch(() => {});
+    }
+
+    const { payment, ...order } = delivery;
     res.status(201).json({
       success: true,
-      data: delivery,
+      data: { ...order, ...payFacts(delivery) },
     });
   })
 );
@@ -171,7 +215,7 @@ router.get(
     const where: any = { customerId: req.user!.userId };
     if (status) where.status = status;
 
-    const [deliveries, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
       prisma.delivery.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -187,6 +231,7 @@ router.get(
             },
           },
           ratings: { where: { type: 'RIDER' }, select: { score: true } },
+          payment: { select: { status: true, metadata: true } },
         },
       }),
       prisma.delivery.count({ where }),
@@ -195,7 +240,7 @@ router.get(
     res.json({
       success: true,
       data: {
-        deliveries,
+        deliveries: rows.map(({ payment, ...d }) => ({ ...d, ...payFacts({ ...d, payment }) })),
         pagination: {
           page,
           limit,
@@ -227,7 +272,7 @@ router.get(
             user: { select: { firstName: true, lastName: true, avatarUrl: true, phone: true } },
           },
         },
-        payment: { select: { id: true, status: true, method: true, amount: true } },
+        payment: { select: { id: true, status: true, method: true, amount: true, metadata: true } },
         ratings: true,
         coupon: { select: { code: true, discountPercent: true, discountFlat: true } },
       },
@@ -243,9 +288,13 @@ router.get(
     if (delivery.rider) {
       delivery.rider.currentLat = null;
       delivery.rider.currentLng = null;
+      // Until the order is paid for, the customer and the rider talk through the app only.
+      if (isAwaitingPayment(delivery)) delivery.rider.user.phone = null;
     }
 
-    res.json({ success: true, data: delivery });
+    const { payment, ...order } = delivery;
+    const { metadata, ...paymentShown } = payment ?? ({} as { metadata?: unknown });
+    res.json({ success: true, data: { ...order, payment: payment ? paymentShown : null, ...payFacts(delivery) } });
   })
 );
 
@@ -256,6 +305,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const delivery = await prisma.delivery.findUnique({
       where: { id: req.params.id as string },
+      include: { payment: { select: { status: true, metadata: true } }, rider: { select: { userId: true } } },
     });
 
     if (!delivery) throw new AppError('Delivery not found', 404);
@@ -263,18 +313,36 @@ router.post(
       throw new AppError('Not authorized', 403);
     }
 
+    // Before a rider is on the way: not yet paid for, or paid and still looking for a rider. A rider
+    // who has accepted and is only waiting for the payment does not stop the customer changing
+    // their mind: nothing has been charged and the rider has not set off.
+    const waitingRider = isAwaitingPayment(delivery);
     const cancellable: string[] = ['DRAFT', 'PENDING_PAYMENT', 'PAID', 'FINDING_RIDER'];
-    if (!cancellable.includes(delivery.status)) {
+    if (!cancellable.includes(delivery.status) && !waitingRider) {
       throw new AppError('Delivery cannot be cancelled at this stage', 400);
     }
 
-    const updated = await prisma.delivery.update({
-      where: { id: delivery.id },
+    // Conditional, so a payment or a rider's acceptance landing in the same moment is not overwritten.
+    const done = await prisma.delivery.updateMany({
+      where: waitingRider
+        ? { id: delivery.id, status: 'RIDER_ASSIGNED', paidAt: null }
+        : { id: delivery.id, status: { in: cancellable as any } },
       data: { status: 'CANCELLED', cancelledAt: new Date() },
     });
+    if (!done.count) throw new AppError('Delivery cannot be cancelled at this stage', 400);
+    const updated = await prisma.delivery.findUnique({ where: { id: delivery.id } });
+    emitDeliveryStatus(delivery.id, 'CANCELLED');
 
-    // Paid orders are refunded in full (cancellation is only allowed before a
-    // rider is assigned, so no rider needs notifying).
+    if (waitingRider && delivery.rider?.userId) {
+      emitNotification(delivery.rider.userId, {
+        type: 'ORDER',
+        title: 'Order cancelled by the customer',
+        body: `The customer cancelled order ${delivery.orderTag} before paying. It has been taken off your list.`,
+        data: { deliveryId: delivery.id },
+      });
+    }
+
+    // Paid orders are refunded in full.
     const refund = await refundDeliveryPayment(delivery.id);
     const refundNote = refundMessage(refund, delivery.totalFee);
     if (refundNote) {
@@ -345,6 +413,9 @@ router.get(
         assignedAt: true,
         pickedUpAt: true,
         createdAt: true,
+        paidAt: true,
+        totalFee: true,
+        payment: { select: { status: true, metadata: true, method: true } },
         customer: { select: { id: true, firstName: true, lastName: true, phone: true, avatarUrl: true } },
         rider: {
           select: {
@@ -373,10 +444,17 @@ router.get(
     // The rider's position is given only while the delivery is under way and only if their app
     // reported it in the last few minutes. Once the package is delivered the customer no longer
     // sees where the rider is.
-    const at = isOnDelivery(delivery.status) ? positionOf(delivery.rider, MAP_FRESH_FOR) : null;
-    const { rider, ...rest } = delivery;
+    // A rider who is still waiting for the payment has not set off: no position, and no phone number
+    // for the customer yet (the two talk through the app until the order is paid for).
+    const waiting = isAwaitingPayment(delivery);
+    const at = isOnDelivery(delivery.status) && !waiting ? positionOf(delivery.rider, MAP_FRESH_FOR) : null;
+    const { rider, payment, ...rest } = delivery;
+    if (rider && waiting && isCustomer) rider.user = { ...rider.user, phone: null };
     const data: any = {
       ...rest,
+      ...payFacts(delivery),
+      // What the customer chose to pay with when making the order, to offer it first.
+      paymentMethod: payment?.method ?? null,
       // Read by app versions before 1.1.15, which drew a "You" pin there. Always empty now.
       liveRiderLat: null,
       liveRiderLng: null,

@@ -1,0 +1,361 @@
+/**
+ * WHEN a delivery is paid for.
+ *
+ * Two ways, and the server supports both at once:
+ *
+ *  - Pay first (every app version before 1.1.16, and any order when PAY_AFTER_RIDER=off):
+ *      PENDING_PAYMENT --paid--> FINDING_RIDER --rider accepts--> RIDER_ASSIGNED ...
+ *
+ *  - Rider first, then pay (app 1.1.16 and later; the customer is charged nothing until a rider
+ *    has taken the order):
+ *      FINDING_RIDER (not paid) --rider accepts--> RIDER_ASSIGNED (not paid; the rider waits)
+ *        --paid within the time allowed--> RIDER_ASSIGNED (paid; the rider sets off) ...
+ *        --not paid in time--> the rider is let go and the order becomes PENDING_PAYMENT: from
+ *          there it is an ordinary pay-first order (pay, then we look for another rider).
+ *      If no rider accepts within FIND_RIDER_MINUTES the order is closed. Nothing was charged.
+ *
+ * No new database columns (see memory of the old server that drops them): an order of the second
+ * kind is marked by its Payment row, created with the order, `metadata.timing = 'AFTER_RIDER'`.
+ * It is "not paid" while that row is not SUCCESS. Orders without the mark are never treated as
+ * unpaid here, so nothing made before this existed can be touched by the timers below.
+ */
+import { Prisma } from '@prisma/client';
+import prisma from './prisma';
+import { AppError } from './errors';
+import { config } from '../config';
+import { generateCode } from './generators';
+import { FAKE_PAYMENTS, verifyPaystackTransaction } from './paystackCharges';
+import { emitDeliveryStatus, emitNotification, emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
+
+export const AFTER_RIDER = 'AFTER_RIDER';
+export const BEFORE_RIDER = 'BEFORE_RIDER';
+
+/** How long a customer has to pay once a rider has accepted. */
+export const payWindowMs = () => config.payAfterRider.windowMinutes * 60_000;
+/** How long an unpaid order looks for a rider before it is closed. */
+export const findRiderMs = () => config.payAfterRider.findRiderMinutes * 60_000;
+/** Unpaid orders one customer may have open at a time (they cost nothing to make, and each one calls riders). */
+export const MAX_OPEN_UNPAID = 3;
+
+/** What is read from an order to know where its payment stands. */
+export const PAY_SELECT = {
+  status: true,
+  paidAt: true,
+  assignedAt: true,
+  payment: { select: { status: true, metadata: true } },
+} as const;
+
+type PayFacts = {
+  status: string;
+  paidAt: Date | null;
+  assignedAt?: Date | null;
+  payment?: { status: string; metadata: Prisma.JsonValue | null } | null;
+};
+
+/** An order that is paid for once a rider has accepted it. */
+export function isRiderFirst(order: PayFacts): boolean {
+  const meta = order.payment?.metadata;
+  return !!meta && typeof meta === 'object' && !Array.isArray(meta) && (meta as Record<string, unknown>).timing === AFTER_RIDER;
+}
+
+/** A rider-first order whose money has not come in. */
+export function isUnpaid(order: PayFacts): boolean {
+  return isRiderFirst(order) && !order.paidAt && order.payment?.status !== 'SUCCESS' && order.payment?.status !== 'REFUNDED';
+}
+
+/** A rider has accepted and is waiting for the customer to pay. */
+export function isAwaitingPayment(order: PayFacts): boolean {
+  return order.status === 'RIDER_ASSIGNED' && isUnpaid(order);
+}
+
+/** The same test as `isUnpaid`, for database queries. */
+export const UNPAID: Prisma.DeliveryWhereInput = {
+  paidAt: null,
+  payment: { is: { status: { in: ['PENDING', 'FAILED'] }, metadata: { path: ['timing'], equals: AFTER_RIDER } } },
+};
+
+/**
+ * Where an order's payment stands, as both apps and the admin console are told it.
+ *  - `paid`: the money is in.
+ *  - `awaitingPayment`: a rider has accepted and is waiting; the customer must pay by `payBy`.
+ */
+export function payFacts(order: PayFacts) {
+  const awaiting = isAwaitingPayment(order);
+  return {
+    payTiming: isRiderFirst(order) ? AFTER_RIDER : BEFORE_RIDER,
+    paid: !!order.paidAt || order.payment?.status === 'SUCCESS',
+    awaitingPayment: awaiting,
+    payBy: awaiting && order.assignedAt ? new Date(order.assignedAt.getTime() + payWindowMs()).toISOString() : null,
+    payWindowMinutes: config.payAfterRider.windowMinutes,
+  };
+}
+
+const naira = (amount: number) => `₦${Math.round(amount).toLocaleString('en-NG')}`;
+
+// ─── A rider takes an order ─────────────────────────────
+
+/**
+ * Give an order to a rider: the rider accepting it, or an admin assigning it. One place, so the two
+ * cannot differ. Only one rider can win: the order is claimed in a single conditional update.
+ */
+export async function assignRider(
+  deliveryId: string,
+  rider: { id: string; userId: string; name: string },
+  by: 'rider' | 'admin',
+): Promise<{ awaitingPayment: boolean }> {
+  const delivery = await prisma.delivery.findUnique({
+    where: { id: deliveryId },
+    include: { payment: { select: { status: true, metadata: true } } },
+  });
+  if (!delivery) throw new AppError('Order not found', 404);
+  if (delivery.riderId) throw new AppError(by === 'rider' ? 'This order has already been accepted' : 'This order already has a rider', 409);
+  if (!['FINDING_RIDER', 'PAID'].includes(delivery.status)) {
+    throw new AppError(by === 'rider' ? 'This order is not available to accept' : 'This order is not awaiting a rider', 400);
+  }
+
+  const claimed = await prisma.delivery.updateMany({
+    where: { id: delivery.id, riderId: null, status: { in: ['FINDING_RIDER', 'PAID'] } },
+    data: {
+      riderId: rider.id,
+      status: 'RIDER_ASSIGNED',
+      assignedAt: new Date(),
+      // Backfill hand-off codes for orders created before codes existed.
+      ...(delivery.dropoffCode ? {} : { dropoffCode: generateCode() }),
+      ...(delivery.pickupCode ? {} : { pickupCode: generateCode() }),
+    },
+  });
+  if (claimed.count === 0) throw new AppError(by === 'rider' ? 'This order has already been accepted' : 'This order already has a rider', 409);
+
+  const waiting = isUnpaid(delivery);
+  const minutes = config.payAfterRider.windowMinutes;
+  emitDeliveryStatus(delivery.id, 'RIDER_ASSIGNED', { awaitingPayment: waiting });
+
+  if (waiting) {
+    emitNotification(delivery.customerId, {
+      type: 'RIDER',
+      title: 'Rider found: pay to confirm',
+      body: `${rider.name} has accepted your order ${delivery.orderTag}. Pay ${naira(delivery.totalFee)} within ${minutes} minutes to confirm the pickup. You have not been charged yet.`,
+      data: { deliveryId: delivery.id, action: { label: 'Pay now', variant: 'purple', route: `/delivery/finding-rider?deliveryId=${delivery.id}` } },
+    });
+    emitNotification(rider.userId, {
+      type: 'ORDER',
+      title: by === 'rider' ? 'Wait for the customer to pay' : 'New delivery assigned: wait for payment',
+      body: `Order ${delivery.orderTag} is yours once the customer pays. They have ${minutes} minutes. Please do not set off until we tell you the payment is in.`,
+      data: { deliveryId: delivery.id },
+    });
+  } else {
+    emitNotification(delivery.customerId, {
+      type: 'RIDER',
+      title: 'Rider Assigned',
+      body: by === 'rider'
+        ? 'A rider has accepted your order and is on the way to pick it up.'
+        : `${rider.name} has been assigned to your order and is on the way.`,
+      data: { deliveryId: delivery.id },
+    });
+    if (by === 'admin') {
+      emitNotification(rider.userId, {
+        type: 'ORDER',
+        title: 'New delivery assigned',
+        body: `${delivery.packageName || 'A package'} · ${delivery.pickupAddress} → ${delivery.dropoffAddress}`,
+        data: { deliveryId: delivery.id },
+      });
+    }
+  }
+  if (by === 'rider') {
+    notifyAdmins({
+      type: 'RIDER',
+      title: 'Rider Assigned',
+      body: `A rider has been assigned to Order ${delivery.orderTag}${waiting ? ' and is waiting for the customer to pay' : ''}`,
+      data: { deliveryId: delivery.id },
+    }).catch(() => {});
+  }
+  return { awaitingPayment: waiting };
+}
+
+// ─── The money has come in ──────────────────────────────
+
+export type Settled = 'released' | 'confirmed' | 'early' | 'already' | 'stray';
+
+/**
+ * A payment for this order has succeeded: move the order on. Safe to call more than once and from
+ * several places at the same moment (the app's check, Paystack's webhook, the timer): each step is
+ * a conditional update, so only the first call does anything.
+ *
+ *  - 'released':  it was waiting for payment with no rider -> now paid and offered to riders
+ *  - 'confirmed': a rider was waiting for this payment     -> the rider is told to set off
+ *  - 'early':     paid while still looking for a rider     -> stays in the search, now paid
+ *  - 'already':   nothing to do, it was paid before
+ *  - 'stray':     the order is no longer waiting for money (cancelled, say): admins are told
+ */
+export async function settlePaid(deliveryId: string): Promise<Settled> {
+  const now = new Date();
+
+  const released = await prisma.delivery.updateMany({
+    where: { id: deliveryId, status: 'PENDING_PAYMENT' },
+    data: { status: 'FINDING_RIDER', paidAt: now },
+  });
+  if (released.count) {
+    const finding = await prisma.delivery.findUnique({
+      where: { id: deliveryId },
+      select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true },
+    });
+    emitDeliveryStatus(deliveryId, 'FINDING_RIDER');
+    emitToRiders('rider:newDelivery', finding);
+    notifyRidersOfNewDelivery(deliveryId).catch(() => {});
+    return 'released';
+  }
+
+  const confirmed = await prisma.delivery.updateMany({
+    where: { id: deliveryId, status: 'RIDER_ASSIGNED', paidAt: null },
+    data: { paidAt: now },
+  });
+  if (confirmed.count) {
+    const d = await prisma.delivery.findUnique({
+      where: { id: deliveryId },
+      select: { id: true, orderTag: true, customerId: true, packageName: true, pickupAddress: true, rider: { select: { userId: true } } },
+    });
+    emitDeliveryStatus(deliveryId, 'RIDER_ASSIGNED', { awaitingPayment: false, paid: true });
+    if (d?.rider?.userId) {
+      emitNotification(d.rider.userId, {
+        type: 'ORDER',
+        title: 'Customer has paid: go to pickup',
+        body: `Order ${d.orderTag} is paid. Head to ${d.pickupAddress} now.`,
+        data: { deliveryId, action: { label: 'Open order', variant: 'purple', route: `/rider/track?id=${deliveryId}` } },
+      });
+    }
+    if (d) {
+      emitNotification(d.customerId, {
+        type: 'PAYMENT',
+        title: 'Payment received',
+        body: `Thank you. Your rider is on the way to pick up ${d.packageName || 'your package'}.`,
+        data: { deliveryId },
+      });
+    }
+    return 'confirmed';
+  }
+
+  const early = await prisma.delivery.updateMany({
+    where: { id: deliveryId, status: { in: ['FINDING_RIDER', 'PAID'] }, paidAt: null },
+    data: { paidAt: now },
+  });
+  if (early.count) return 'early';
+
+  const d = await prisma.delivery.findUnique({ where: { id: deliveryId }, select: { status: true, orderTag: true, paidAt: true, totalFee: true } });
+  if (d && d.paidAt && !['CANCELLED', 'FAILED'].includes(d.status)) return 'already';
+
+  // The money came in for an order that is no longer waiting for it (cancelled, say).
+  // It is not sent to riders; a person decides about the refund.
+  await notifyAdmins({
+    type: 'PAYMENT',
+    title: 'Payment arrived for an order that is no longer waiting for it',
+    body: `Order ${d?.orderTag ?? deliveryId} is ${d?.status ?? 'missing'}, but its payment${d ? ` of ${naira(d.totalFee)}` : ''} has just been confirmed. Check whether it needs a refund.`,
+    data: { deliveryId },
+  });
+  return 'stray';
+}
+
+/**
+ * Ask Paystack whether a payment that we still have as waiting has in fact gone through, and if so
+ * record it and move the order on. Returns true when the order is now paid.
+ */
+export async function confirmIfLanded(payment: { id: string; deliveryId: string; status: string; paystackRef: string | null }): Promise<boolean> {
+  if (payment.status === 'SUCCESS') return true;
+  if (FAKE_PAYMENTS || !payment.paystackRef) return false;
+  try {
+    const result = await verifyPaystackTransaction(payment.paystackRef);
+    if (result?.status !== 'success') return false;
+    await prisma.payment.updateMany({ where: { id: payment.id, status: { in: ['PENDING', 'FAILED'] } }, data: { status: 'SUCCESS' } });
+    await settlePaid(payment.deliveryId);
+    return true;
+  } catch {
+    return false; // Paystack unreachable or no such transaction: treat as not paid, the webhook still applies later
+  }
+}
+
+// ─── Timers ─────────────────────────────────────────────
+
+/** Riders who have waited the full time for a payment are let go; the order becomes pay-first. */
+export async function releaseLapsedHolds(now = Date.now()): Promise<number> {
+  const lapsed = await prisma.delivery.findMany({
+    where: { ...UNPAID, status: 'RIDER_ASSIGNED', assignedAt: { lt: new Date(now - payWindowMs()) } },
+    select: {
+      id: true, orderTag: true, customerId: true, totalFee: true, packageName: true,
+      rider: { select: { userId: true } },
+      payment: { select: { id: true, deliveryId: true, status: true, paystackRef: true } },
+    },
+    take: 50,
+  });
+  let released = 0;
+  for (const d of lapsed) {
+    // The customer may have paid in the last moments without the app or the webhook telling us yet.
+    if (d.payment && (await confirmIfLanded(d.payment))) continue;
+    const freed = await prisma.delivery.updateMany({
+      where: { id: d.id, status: 'RIDER_ASSIGNED', paidAt: null },
+      data: { status: 'PENDING_PAYMENT', riderId: null, assignedAt: null },
+    });
+    if (!freed.count) continue;
+    released++;
+    emitDeliveryStatus(d.id, 'PENDING_PAYMENT', { riderReleased: true });
+    if (d.rider?.userId) {
+      emitNotification(d.rider.userId, {
+        type: 'ORDER',
+        title: 'Order released: the customer did not pay',
+        body: `The customer did not pay for order ${d.orderTag} in time, so it has been taken off your list. You are free to take other orders.`,
+        data: { deliveryId: d.id },
+      });
+    }
+    emitNotification(d.customerId, {
+      type: 'PAYMENT',
+      title: 'Your rider could not wait any longer',
+      body: `Order ${d.orderTag} was not paid within ${config.payAfterRider.windowMinutes} minutes, so the rider was released. You have not been charged. Pay ${naira(d.totalFee)} now and we will find you another rider, or cancel the order.`,
+      data: { deliveryId: d.id, action: { label: 'Open order', variant: 'purple', route: `/delivery/finding-rider?deliveryId=${d.id}` } },
+    });
+  }
+  return released;
+}
+
+/** Unpaid orders that no rider has taken in the time allowed are closed. Nothing was charged. */
+export async function closeUnansweredOrders(now = Date.now()): Promise<number> {
+  const stale = await prisma.delivery.findMany({
+    where: { ...UNPAID, status: 'FINDING_RIDER', riderId: null, createdAt: { lt: new Date(now - findRiderMs()) } },
+    select: { id: true, orderTag: true, customerId: true, packageName: true },
+    take: 50,
+  });
+  let closed = 0;
+  for (const d of stale) {
+    const done = await prisma.delivery.updateMany({
+      where: { id: d.id, status: 'FINDING_RIDER', riderId: null, paidAt: null },
+      data: { status: 'CANCELLED', cancelledAt: new Date() },
+    });
+    if (!done.count) continue;
+    closed++;
+    emitDeliveryStatus(d.id, 'CANCELLED', { noRider: true });
+    emitNotification(d.customerId, {
+      type: 'ORDER',
+      title: 'No rider was available',
+      body: `We could not find a rider for ${d.packageName || 'your package'} (order ${d.orderTag}), so the order was closed. You have not been charged. Please try again in a little while.`,
+      data: { deliveryId: d.id },
+    });
+  }
+  return closed;
+}
+
+let running = false;
+async function tick() {
+  if (running) return;
+  running = true;
+  try {
+    await releaseLapsedHolds();
+    await closeUnansweredOrders();
+  } catch (err) {
+    console.error('[order payment] timer failed:', (err as Error).message);
+  } finally {
+    running = false;
+  }
+}
+
+/** Started once with the server. */
+export function startOrderPaymentChecks() {
+  setInterval(tick, 30_000).unref();
+  setTimeout(tick, 15_000).unref();
+}

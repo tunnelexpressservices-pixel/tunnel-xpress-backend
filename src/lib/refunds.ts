@@ -27,7 +27,7 @@ export async function refundDeliveryPayment(deliveryId: string): Promise<RefundO
 
   if (!config.paystack.secretKey || !payment.paystackRef) return 'failed';
   try {
-    const res = await fetch('https://api.paystack.co/refund', {
+    const res = await fetch(`${config.paystack.apiUrl}/refund`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${config.paystack.secretKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ transaction: payment.paystackRef }),
