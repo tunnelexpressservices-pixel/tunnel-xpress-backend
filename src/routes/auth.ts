@@ -533,6 +533,8 @@ router.get(
         isPhoneVerified: true,
         referralCode: true,
         createdAt: true,
+        // The app reads the coupon balance from here to decide whether it can be used to pay.
+        wallet: { select: { balance: true, currency: true } },
       },
     });
 
