@@ -466,6 +466,12 @@ router.get(
 
     // The dropoff code is for the customer's eyes only (they read it to the rider).
     if (!isCustomer) { data.dropoffCode = null; data.pickupCode = null; }
+    // Until the order is paid for, the waiting rider is not given the customer's numbers either.
+    if (waiting && isRider) {
+      data.pickupContactPhone = null;
+      data.dropoffContactPhone = null;
+      if (data.customer) data.customer = { ...data.customer, phone: null };
+    }
 
     res.json({ success: true, data });
   })

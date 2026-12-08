@@ -77,16 +77,21 @@ export const UNPAID: Prisma.DeliveryWhereInput = {
 /**
  * Where an order's payment stands, as both apps and the admin console are told it.
  *  - `paid`: the money is in.
- *  - `awaitingPayment`: a rider has accepted and is waiting; the customer must pay by `payBy`.
+ *  - `awaitingPayment`: a rider has accepted and is waiting; the customer must pay by `payBy`
+ *    (`paySecondsLeft` from now).
  */
 export function payFacts(order: PayFacts) {
   const awaiting = isAwaitingPayment(order);
+  const payBy = awaiting && order.assignedAt ? order.assignedAt.getTime() + payWindowMs() : null;
   return {
     payTiming: isRiderFirst(order) ? AFTER_RIDER : BEFORE_RIDER,
     paid: !!order.paidAt || order.payment?.status === 'SUCCESS',
     awaitingPayment: awaiting,
-    payBy: awaiting && order.assignedAt ? new Date(order.assignedAt.getTime() + payWindowMs()).toISOString() : null,
+    payBy: payBy ? new Date(payBy).toISOString() : null,
+    // Counted here, so a phone whose clock is wrong still shows the right time left.
+    paySecondsLeft: payBy ? Math.max(0, Math.round((payBy - Date.now()) / 1000)) : null,
     payWindowMinutes: config.payAfterRider.windowMinutes,
+    findRiderMinutes: config.payAfterRider.findRiderMinutes,
   };
 }
 
