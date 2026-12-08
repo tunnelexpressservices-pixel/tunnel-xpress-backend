@@ -24,6 +24,7 @@ import prisma from './prisma';
 import { AppError } from './errors';
 import { config } from '../config';
 import { generateCode } from './generators';
+import { sendEmail } from './email';
 import { FAKE_PAYMENTS, verifyPaystackTransaction } from './paystackCharges';
 import { emitDeliveryStatus, emitNotification, emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 
@@ -97,6 +98,18 @@ export function payFacts(order: PayFacts) {
 
 const naira = (amount: number) => `₦${Math.round(amount).toLocaleString('en-NG')}`;
 
+/**
+ * The apps have no system push notifications: a message only shows while the app is open. So the
+ * two moments that cannot wait are also sent by email, which does reach a phone that was put down.
+ * Never holds anything up: sent in the background, failures are only logged.
+ */
+function emailUser(userId: string, subject: string, text: string) {
+  prisma.user
+    .findUnique({ where: { id: userId }, select: { email: true } })
+    .then((u) => (u?.email ? sendEmail({ to: u.email, subject, text }) : null))
+    .catch((err) => console.error('[order payment] email failed:', (err as Error).message));
+}
+
 // ─── A rider takes an order ─────────────────────────────
 
 /**
@@ -142,6 +155,17 @@ export async function assignRider(
       body: `${rider.name} has accepted your order ${delivery.orderTag}. Pay ${naira(delivery.totalFee)} within ${minutes} minutes to confirm the pickup. You have not been charged yet.`,
       data: { deliveryId: delivery.id, action: { label: 'Pay now', variant: 'purple', route: `/delivery/finding-rider?deliveryId=${delivery.id}` } },
     });
+    emailUser(
+      delivery.customerId,
+      `A rider has accepted order ${delivery.orderTag}: pay within ${minutes} minutes`,
+      `${rider.name} has accepted your Tunnel Express order ${delivery.orderTag} and is waiting.
+
+` +
+        `Open the Tunnel Express app and pay ${naira(delivery.totalFee)} within ${minutes} minutes to confirm the pickup. You have not been charged yet.
+
+` +
+        `If the order is not paid in time the rider is released. You can still pay afterwards and we will find you another rider, or cancel the order in the app.`,
+    );
     emitNotification(rider.userId, {
       type: 'ORDER',
       title: by === 'rider' ? 'Wait for the customer to pay' : 'New delivery assigned: wait for payment',
@@ -227,6 +251,9 @@ export async function settlePaid(deliveryId: string): Promise<Settled> {
         body: `Order ${d.orderTag} is paid. Head to ${d.pickupAddress} now.`,
         data: { deliveryId, action: { label: 'Open order', variant: 'purple', route: `/rider/track?id=${deliveryId}` } },
       });
+      emailUser(d.rider.userId, `Order ${d.orderTag} is paid: go to the pickup`, `The customer has paid for order ${d.orderTag}. Head to ${d.pickupAddress} now.
+
+Open the Tunnel Express app for the details.`);
     }
     if (d) {
       emitNotification(d.customerId, {
