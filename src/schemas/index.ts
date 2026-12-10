@@ -107,8 +107,8 @@ export const createDeliverySchema = z.object({
   // How the customer means to pay, when they have already chosen. Can still be changed at payment.
   // WALLET is the coupon balance (its name in every app version); WALLET_BALANCE is money paid in.
   paymentMethod: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET', 'WALLET_BALANCE']).optional(),
-  // "Pay after delivery": the customer pays the rider directly, by cash or transfer. Refused until the
-  // rider wallet exists (see the create route). Left out, the order is paid for in the app as before.
+  // "Pay after delivery": the customer pays the rider directly, by cash or transfer. Refused while
+  // that is switched off (PAY_RIDER). Left out, the order is paid for in the app as before.
   payTiming: z.enum(['AFTER_DELIVERY']).optional(),
 });
 
@@ -139,6 +139,11 @@ export const walletTopUpSchema = z.object({
 
 export const walletVerifySchema = z.object({
   reference: z.string().min(1, 'Reference is required'),
+});
+
+// How a rider is paid: by customers directly (commission from the wallet), or by the company.
+export const riderOptionSchema = z.object({
+  option: z.enum(['PAY_AS_YOU_GO', 'DAILY_PAYMENT']),
 });
 
 export const walletDefaultPaymentSchema = z.object({

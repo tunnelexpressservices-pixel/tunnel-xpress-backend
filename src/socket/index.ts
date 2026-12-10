@@ -5,6 +5,7 @@ import { config } from '../config';
 import prisma from '../lib/prisma';
 import { AuthPayload } from '../middleware/auth';
 import { DISTANCE_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
+import { PAY_AS_YOU_GO, isPayRider } from '../lib/payMarks';
 
 let io: SocketIOServer;
 
@@ -235,10 +236,10 @@ export async function notifyAdmins(notification: { type: string; title: string; 
 // still get notified; the ones we can place are ranked closest-first.
 
 export async function notifyRidersOfNewDelivery(deliveryId: string) {
-  const delivery = await prisma.delivery.findUnique({ where: { id: deliveryId } });
+  const delivery = await prisma.delivery.findUnique({ where: { id: deliveryId }, include: { payment: { select: { metadata: true } } } });
   if (!delivery || delivery.status !== 'FINDING_RIDER') return;
 
-  const riders = await prisma.riderProfile.findMany({
+  let riders = await prisma.riderProfile.findMany({
     where: {
       availability: 'ONLINE',
       isApproved: true,
@@ -247,6 +248,17 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
     select: { id: true, userId: true, currentLat: true, currentLng: true, lastLocationAt: true },
     take: 50,
   });
+  // An order the customer pays the rider for is only for riders who chose to be paid that way
+  // (lib/riderWallet.ts); the others are not shown it, so they are not told of it either.
+  const direct = isPayRider(delivery);
+  if (direct && riders.length) {
+    const taking = await prisma.fundedWallet.findMany({
+      where: { defaultTiming: PAY_AS_YOU_GO, userId: { in: riders.map((r) => r.userId) } },
+      select: { userId: true },
+    });
+    const takes = new Set(taking.map((w) => w.userId));
+    riders = riders.filter((r) => takes.has(r.userId));
+  }
 
   const declined = new Set(delivery.declinedRiderIds ?? []);
   const ranked = riders
@@ -263,7 +275,7 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
     await emitNotification(r.userId, {
       type: 'ORDER',
       title: 'New delivery available',
-      body: `${delivery.packageName || 'A package'} · ₦${fee} · ${delivery.pickupAddress} → ${delivery.dropoffAddress}`,
+      body: `${delivery.packageName || 'A package'} · ₦${fee}${direct ? ' (the customer pays you)' : ''} · ${delivery.pickupAddress} → ${delivery.dropoffAddress}`,
       data: {
         deliveryId: delivery.id,
         action: { label: 'View order', variant: 'purple', route: '/rider/orders' },
@@ -275,7 +287,7 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
   await notifyAdmins({
     type: 'ORDER',
     title: 'New Order Created',
-    body: `${delivery.orderTag} · ₦${fee} · ${delivery.pickupAddress} → ${delivery.dropoffAddress} needs a rider.`,
+    body: `${delivery.orderTag} · ₦${fee}${direct ? ' (paid to the rider)' : ''} · ${delivery.pickupAddress} → ${delivery.dropoffAddress} needs a rider.`,
     data: { deliveryId: delivery.id },
   });
 }

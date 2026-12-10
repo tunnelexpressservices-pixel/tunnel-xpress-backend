@@ -18,6 +18,7 @@ import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { riderShareFor, riderShareOf } from '../lib/commission';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace } from '../lib/riderPosition';
 import { isUnpaid, assignRider, isAwaitingPayment, payFacts } from '../lib/orderPayment';
+import { chargeCommission, commissionOf, earningMark, isPayRider, riderStanding, takesPayRider } from '../lib/riderWallet';
 
 const router = Router();
 
@@ -85,7 +86,28 @@ function forRider(order: OrderRow, earned?: number) {
   const shown = isUnpaid(order)
     ? { ...rest, pickupContactPhone: null, dropoffContactPhone: null, customer: rest.customer ? { ...rest.customer, phone: null } : rest.customer }
     : rest;
-  return { ...shown, riderShare: earned ?? riderShareFor(order), ...payFacts(order) };
+  const riderShare = earned ?? riderShareFor(order);
+  // An order the customer pays the rider for: the rider collects the whole fee, and our commission
+  // comes out of their wallet when it is delivered. For every other order both are null.
+  const direct = isPayRider(order);
+  return {
+    ...shown,
+    riderShare,
+    ...payFacts(order),
+    collectAmount: direct ? Math.round(order.totalFee) : null,
+    commissionDue: direct ? Math.max(0, Math.round(order.totalFee) - riderShare) : null,
+  };
+}
+
+/**
+ * A delivered order the customer paid the rider for: our commission comes out of the rider's wallet.
+ * The delivery itself is never held up by this: if it cannot be taken now, the timer in
+ * lib/orderPayment.ts takes it (chargeMissedCommissions).
+ */
+async function takeCommission(delivery: { id: string; orderTag: string; totalFee: number }, riderUserId: string) {
+  await chargeCommission(delivery, riderUserId).catch((err) => {
+    console.error(`[rider wallet] commission for ${delivery.orderTag} not taken yet:`, (err as Error).message);
+  });
 }
 
 /** Said to a rider who tries to move an order on before the customer has paid for it. */
@@ -110,7 +132,23 @@ router.get(
       select: ORDER_SELECT,
     });
 
-    res.json({ success: true, data: orders.map((o) => forRider(o)) });
+    // Orders the customer pays the rider for are shown only to riders who chose to be paid that way.
+    // Such a rider sees them all; `canAccept` is false, with what is missing, when their wallet
+    // cannot cover our commission on one. (Left out by hand, not in the query: most orders have no
+    // payment record at this point, and "not marked" cannot be asked of a record that is not there.)
+    const direct = orders.some((o) => isPayRider(o));
+    const standing = direct ? await riderStanding(req.user!.userId, profile.id) : null;
+    const takes = !!standing && takesPayRider(standing);
+
+    const shown = orders
+      .filter((o) => !isPayRider(o) || takes)
+      .map((o) => {
+        const row = forRider(o);
+        const short = isPayRider(o) && standing ? Math.max(0, commissionOf(o.totalFee) - Math.max(0, standing.available)) : 0;
+        return { ...row, canAccept: short === 0, blocked: short > 0 ? ('WALLET_LOW' as const) : null, shortBy: short > 0 ? short : null };
+      });
+
+    res.json({ success: true, data: shown });
   })
 );
 
@@ -204,11 +242,14 @@ router.post(
     if (expected === 'PICKED_UP') data.pickedUpAt = new Date();
     if (expected === 'DELIVERED') data.deliveredAt = new Date();
 
-    const updated = await prisma.delivery.update({
-      where: { id: delivery.id },
-      data,
-      select: ORDER_SELECT,
-    });
+    // Only one request moves the order on. A second tap in the same moment finds it moved, and is
+    // answered with the order as it now stands: the trip, the earning and the commission are
+    // counted once.
+    const moved = await prisma.delivery.updateMany({ where: { id: delivery.id, status: delivery.status }, data });
+    if (!moved.count) {
+      const current = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: ORDER_SELECT });
+      return res.json({ success: true, data: forRider(current!) });
+    }
 
     let earned: number | undefined;
     if (expected === 'DELIVERED') {
@@ -218,12 +259,14 @@ router.post(
       });
       // Record what the rider gets for this trip (idempotent on deliveryId).
       const amount = riderShareOf(delivery.totalFee);
+      const direct = isPayRider(delivery);
       const earning = await prisma.riderEarning.upsert({
         where: { deliveryId: delivery.id },
-        create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0 },
+        create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0, ...earningMark(direct) },
         update: {},
       });
       earned = earning.amount;
+      if (direct) await takeCommission(delivery, req.user!.userId);
       // First completed delivery for a referred customer or rider: both sides of that referral are rewarded.
       await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
       await maybeRewardReferral(req.user!.userId, 'RIDER');
@@ -237,7 +280,9 @@ router.post(
     };
     if (notif[expected]) emitNotification(delivery.customerId, { type: 'ORDER', ...notif[expected], data: { deliveryId: delivery.id } });
 
-    res.json({ success: true, data: forRider(updated, earned) });
+    // Read after the steps above, so the answer has what they changed (paid, once the commission is taken).
+    const updated = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: ORDER_SELECT });
+    res.json({ success: true, data: forRider(updated!, earned) });
   })
 );
 
@@ -289,14 +334,17 @@ router.post(
       if (!delivery.pickupCode || code !== delivery.pickupCode) {
         throw new AppError('That code is incorrect. Ask the customer to confirm it.', 400);
       }
-      const updated = await prisma.delivery.update({
-        where: { id: delivery.id },
+      const picked = await prisma.delivery.updateMany({
+        where: { id: delivery.id, status: 'RIDER_ASSIGNED' },
         data: { status: 'PICKED_UP', pickedUpAt: new Date() },
-        select: ORDER_SELECT,
       });
-      emitDeliveryStatus(delivery.id, 'PICKED_UP');
-      emitNotification(delivery.customerId, { type: 'ORDER', title: 'Package Picked Up', body: 'Your package has been picked up and is on its way.', data: { deliveryId: delivery.id } });
-      return res.json({ success: true, data: forRider(updated) });
+      const updated = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: ORDER_SELECT });
+      // The code sent twice in the same moment: the second is answered, but announces nothing again.
+      if (picked.count) {
+        emitDeliveryStatus(delivery.id, 'PICKED_UP');
+        emitNotification(delivery.customerId, { type: 'ORDER', title: 'Package Picked Up', body: 'Your package has been picked up and is on its way.', data: { deliveryId: delivery.id } });
+      }
+      return res.json({ success: true, data: forRider(updated!) });
     }
 
     // ── Dropoff leg: verify the dropoff code → DELIVERED ──
@@ -307,26 +355,32 @@ router.post(
       throw new AppError('That code is incorrect. Ask the customer to confirm it.', 400);
     }
 
-    const updated = await prisma.delivery.update({
-      where: { id: delivery.id },
+    // Only one request completes the delivery. The code sent twice in the same moment: the second
+    // finds it done and is answered as for an order already delivered, so the trip, the earning and
+    // the commission are counted once.
+    const done = await prisma.delivery.updateMany({
+      where: { id: delivery.id, status: { in: ['RIDER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT'] } },
       data: { status: 'DELIVERED', deliveredAt: new Date(), pickedUpAt: delivery.pickedUpAt ?? new Date() },
-      select: ORDER_SELECT,
     });
+    if (!done.count) return res.json({ success: true, data: { id: delivery.id, status: 'DELIVERED' } });
 
     await prisma.riderProfile.update({ where: { id: profile.id }, data: { totalDeliveries: { increment: 1 } } });
     const amount = riderShareOf(delivery.totalFee);
+    const direct = isPayRider(delivery);
     const earning = await prisma.riderEarning.upsert({
       where: { deliveryId: delivery.id },
-      create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0 },
+      create: { riderProfileId: profile.id, deliveryId: delivery.id, amount, distanceKm: delivery.distanceKm ?? 0, ...earningMark(direct) },
       update: {},
     });
+    if (direct) await takeCommission(delivery, req.user!.userId);
     await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
     await maybeRewardReferral(req.user!.userId, 'RIDER');
 
     emitDeliveryStatus(delivery.id, 'DELIVERED');
     emitNotification(delivery.customerId, { type: 'ORDER', title: 'Delivered', body: 'Your package has been delivered successfully.', data: { deliveryId: delivery.id } });
 
-    res.json({ success: true, data: forRider(updated, earning.amount) });
+    const updated = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: ORDER_SELECT });
+    res.json({ success: true, data: forRider(updated!, earning.amount) });
   })
 );
 

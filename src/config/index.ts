@@ -83,6 +83,17 @@ export const config = {
     maxTopUp: wholeNumber('WALLET_MAX_TOPUP_NGN', 500_000, 1_000, 10_000_000),
   },
 
+  // "Pay after delivery": the customer pays the rider directly (cash or transfer) and the company's
+  // commission is taken from the rider's prepaid wallet when the order is delivered
+  // (lib/riderWallet.ts). OFF unless PAY_RIDER=on, and only with the wallet on: the rider wallet
+  // lives in the same two tables. While it is off, riders have no wallet and no such order is taken.
+  payRider: {
+    enabled: process.env.PAY_RIDER === 'on' && process.env.CUSTOMER_WALLET === 'on',
+    // Below this the rider's app says "Wallet balance is low". (What a rider needs to accept an
+    // order is that order's commission, whatever this is set to.)
+    lowBalance: wholeNumber('RIDER_WALLET_LOW_NGN', 500, 0, 100_000),
+  },
+
   // The company's cut of each delivery fee, in percent; the rider keeps the rest. It applies to deliveries
   // completed from now on: what a rider earned on an earlier delivery is recorded and never recalculated.
   commissionPercent: wholeNumber('COMMISSION_PERCENT', 10, 0, 50),

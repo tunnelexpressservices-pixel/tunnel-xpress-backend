@@ -18,6 +18,11 @@
  * kind is marked by its Payment row, created with the order, `metadata.timing = 'AFTER_RIDER'`.
  * It is "not paid" while that row is not SUCCESS. Orders without the mark are never treated as
  * unpaid here, so nothing made before this existed can be touched by the timers below.
+ *
+ * A third kind, "pay after delivery" (lib/riderWallet.ts): the customer pays the RIDER, by cash or
+ * transfer, when the package arrives. Marked the same way, `metadata.timing = 'PAY_RIDER'`. Nothing
+ * is ever paid in the app for it, so it is not "unpaid" in the sense above: no rider waits for a
+ * payment and no timer hands the order back. Only the search for a rider ends the same way.
  */
 import { Prisma } from '@prisma/client';
 import prisma from './prisma';
@@ -27,6 +32,8 @@ import { generateCode } from './generators';
 import { sendEmail } from './email';
 import { FAKE_PAYMENTS, verifyPaystackTransaction } from './paystackCharges';
 import { emitDeliveryStatus, emitNotification, emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
+import { IS_PAY_RIDER, PAY_RIDER, isPayRider } from './payMarks';
+import { assertCanTake, chargeMissedCommissions, commissionOf } from './riderWallet';
 
 export const AFTER_RIDER = 'AFTER_RIDER';
 export const BEFORE_RIDER = 'BEFORE_RIDER';
@@ -76,16 +83,26 @@ export const UNPAID: Prisma.DeliveryWhereInput = {
 };
 
 /**
+ * Every order nobody has paid for yet, for `NOT:` in the admin's money figures: a rider-first order
+ * still to be paid in the app, and an order the customer pays the rider for that is not delivered
+ * (or was cancelled before it was).
+ */
+export const NOT_PAID_YET: Prisma.DeliveryWhereInput[] = [UNPAID, { paidAt: null, ...IS_PAY_RIDER }];
+
+/**
  * Where an order's payment stands, as both apps and the admin console are told it.
  *  - `paid`: the money is in.
  *  - `awaitingPayment`: a rider has accepted and is waiting; the customer must pay by `payBy`
  *    (`paySecondsLeft` from now).
+ *  - `payRider`: the customer pays the rider, not the app. `paid` turns true when it is delivered.
  */
 export function payFacts(order: PayFacts) {
   const awaiting = isAwaitingPayment(order);
   const payBy = awaiting && order.assignedAt ? order.assignedAt.getTime() + payWindowMs() : null;
+  const payRider = isPayRider(order);
   return {
-    payTiming: isRiderFirst(order) ? AFTER_RIDER : BEFORE_RIDER,
+    payTiming: payRider ? PAY_RIDER : isRiderFirst(order) ? AFTER_RIDER : BEFORE_RIDER,
+    payRider,
     paid: !!order.paidAt || order.payment?.status === 'SUCCESS',
     awaitingPayment: awaiting,
     payBy: payBy ? new Date(payBy).toISOString() : null,
@@ -130,6 +147,10 @@ export async function assignRider(
   if (!['FINDING_RIDER', 'PAID'].includes(delivery.status)) {
     throw new AppError(by === 'rider' ? 'This order is not available to accept' : 'This order is not awaiting a rider', 400);
   }
+  // The customer pays the rider for this one: only a rider who has chosen that, and whose wallet
+  // covers our commission, may take it.
+  const direct = isPayRider(delivery);
+  if (direct) await assertCanTake(rider, delivery, by);
 
   const claimed = await prisma.delivery.updateMany({
     where: { id: delivery.id, riderId: null, status: { in: ['FINDING_RIDER', 'PAID'] } },
@@ -170,6 +191,20 @@ export async function assignRider(
       type: 'ORDER',
       title: by === 'rider' ? 'Wait for the customer to pay' : 'New delivery assigned: wait for payment',
       body: `Order ${delivery.orderTag} is yours once the customer pays. They have ${minutes} minutes. Please do not set off until we tell you the payment is in.`,
+      data: { deliveryId: delivery.id },
+    });
+  } else if (direct) {
+    const fee = commissionOf(delivery.totalFee);
+    emitNotification(delivery.customerId, {
+      type: 'RIDER',
+      title: 'Rider Assigned',
+      body: `${rider.name} has accepted your order ${delivery.orderTag} and is on the way to pick it up. Pay the rider ${naira(delivery.totalFee)}, by cash or transfer, when your package is delivered.`,
+      data: { deliveryId: delivery.id },
+    });
+    emitNotification(rider.userId, {
+      type: 'ORDER',
+      title: by === 'rider' ? 'Collect payment from the customer' : 'New delivery assigned: collect payment from the customer',
+      body: `Order ${delivery.orderTag}: the customer pays you ${naira(delivery.totalFee)} on delivery, by cash or transfer. Our commission of ${naira(fee)} will be taken from your wallet when it is delivered.`,
       data: { deliveryId: delivery.id },
     });
   } else {
@@ -346,10 +381,16 @@ export async function releaseLapsedHolds(now = Date.now()): Promise<number> {
   return released;
 }
 
-/** Unpaid orders that no rider has taken in the time allowed are closed. Nothing was charged. */
+/**
+ * Orders nothing has been paid for (rider-first ones, and those the customer pays the rider for)
+ * that no rider has taken in the time allowed are closed. Nothing was charged.
+ */
 export async function closeUnansweredOrders(now = Date.now()): Promise<number> {
   const stale = await prisma.delivery.findMany({
-    where: { ...UNPAID, status: 'FINDING_RIDER', riderId: null, createdAt: { lt: new Date(now - findRiderMs()) } },
+    where: {
+      status: 'FINDING_RIDER', riderId: null, createdAt: { lt: new Date(now - findRiderMs()) },
+      OR: [UNPAID, { paidAt: null, ...IS_PAY_RIDER }],
+    },
     select: { id: true, orderTag: true, customerId: true, packageName: true },
     take: 50,
   });
@@ -379,6 +420,7 @@ async function tick() {
   try {
     await releaseLapsedHolds();
     await closeUnansweredOrders();
+    if (config.payRider.enabled) await chargeMissedCommissions();
   } catch (err) {
     console.error('[order payment] timer failed:', (err as Error).message);
   } finally {

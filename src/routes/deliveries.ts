@@ -13,7 +13,8 @@ import { config } from '../config';
 import { submitRating } from '../lib/ratings';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { MAP_FRESH_FOR, isOnDelivery, positionOf } from '../lib/riderPosition';
-import { AFTER_DELIVERY, FUNDED, PAY_RIDER_CLOSED_MESSAGE, PAY_RIDER_OPEN, isFunded } from '../lib/customerWallet';
+import { AFTER_DELIVERY, FUNDED, PAY_RIDER_CLOSED_MESSAGE, isFunded } from '../lib/customerWallet';
+import { IS_PAY_RIDER, MAX_OPEN_PAY_RIDER, PAY_RIDER, isPayRider } from '../lib/riderWallet';
 import { z } from 'zod';
 
 const router = Router();
@@ -92,18 +93,25 @@ router.post(
     const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
     const estimatedMinutes = estimateDeliveryTime(distanceKm);
 
-    // "Pay after delivery" (the customer pays the rider directly) is closed until the rider wallet
-    // exists: see PAY_RIDER_OPEN. Even when it opens, the order path for it has still to be written,
-    // so it is refused here either way.
-    if (data.payTiming === AFTER_DELIVERY) {
-      throw new AppError(PAY_RIDER_OPEN ? 'Paying the rider directly is not ready yet. Please choose Pay Before Delivery for now.' : PAY_RIDER_CLOSED_MESSAGE, 400);
+    // "Pay after delivery": the customer pays the rider directly, by cash or transfer, and nothing
+    // in the app (lib/riderWallet.ts). Such an order costs nothing to make and calls riders at once,
+    // so one customer may only have a few of them not yet picked up.
+    const payRider = data.payTiming === AFTER_DELIVERY;
+    if (payRider) {
+      if (!config.payRider.enabled) throw new AppError(PAY_RIDER_CLOSED_MESSAGE, 400);
+      const open = await prisma.delivery.count({
+        where: { ...IS_PAY_RIDER, customerId, status: { in: ['FINDING_RIDER', 'RIDER_ASSIGNED'] } },
+      });
+      if (open >= MAX_OPEN_PAY_RIDER) {
+        throw new AppError(`You already have ${open} orders waiting for a rider or for pickup. Please wait for one to be picked up, or cancel one, before making another.`, 429);
+      }
     }
     // WALLET_BALANCE is wallet money; it is stored as method WALLET with a mark (WALLET alone is the coupon balance).
     const walletMoney = data.paymentMethod === 'WALLET_BALANCE';
     // Rider first, then pay: only when the app asks for it (1.1.16 and later) and it is switched on.
     // Such an order costs nothing to make and calls riders at once, so one customer may only have
     // a few of them open.
-    const riderFirst = config.payAfterRider.enabled && data.payAfterRider === true;
+    const riderFirst = !payRider && config.payAfterRider.enabled && data.payAfterRider === true;
     if (riderFirst) {
       const open = await prisma.delivery.count({
         where: { ...UNPAID, customerId, status: { in: ['FINDING_RIDER', 'RIDER_ASSIGNED'] } },
@@ -144,7 +152,7 @@ router.post(
       data: {
         orderTag,
         customerId,
-        status: riderFirst ? 'FINDING_RIDER' : 'PENDING_PAYMENT',
+        status: riderFirst || payRider ? 'FINDING_RIDER' : 'PENDING_PAYMENT',
         pickupAddress: data.pickupAddress,
         pickupLat: data.pickupLat,
         pickupLng: data.pickupLng,
@@ -186,12 +194,19 @@ router.post(
               },
             }
           : {}),
+        // The mark of an order the customer pays the rider for. Its payment record is never paid in
+        // the app (so its `method` means nothing): it turns SUCCESS when the order is delivered and
+        // our commission has been taken from the rider's wallet.
+        ...(payRider
+          ? { payment: { create: { userId: customerId, amount: fee.totalFee - discountAmount, status: 'PENDING', metadata: { timing: PAY_RIDER } } } }
+          : {}),
       },
       include: { payment: { select: { status: true, metadata: true } } },
     });
 
-    if (riderFirst) {
-      // Riders are called now; the customer pays when one of them has accepted.
+    if (riderFirst || payRider) {
+      // Riders are called now. Rider-first: the customer pays when one of them has accepted.
+      // Pay after delivery: the customer pays that rider when the package arrives.
       emitToRiders('rider:newDelivery', {
         id: delivery.id, orderTag: delivery.orderTag, pickupAddress: delivery.pickupAddress, dropoffAddress: delivery.dropoffAddress,
         totalFee: delivery.totalFee, distanceKm: delivery.distanceKm, packageName: delivery.packageName, riderType: delivery.riderType,
@@ -464,7 +479,8 @@ router.get(
       ...rest,
       ...payFacts(delivery),
       // What the customer chose to pay with when making the order, to offer it first.
-      paymentMethod: payment ? (payment.method === 'WALLET' && isFunded(payment) ? 'WALLET_BALANCE' : payment.method) : null,
+      // Nothing for an order the customer pays the rider for: there is no payment in the app.
+      paymentMethod: payment && !isPayRider(delivery) ? (payment.method === 'WALLET' && isFunded(payment) ? 'WALLET_BALANCE' : payment.method) : null,
       // Read by app versions before 1.1.15, which drew a "You" pin there. Always empty now.
       liveRiderLat: null,
       liveRiderLng: null,

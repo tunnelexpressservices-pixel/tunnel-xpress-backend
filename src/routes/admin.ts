@@ -9,7 +9,7 @@ import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentC
 import { config } from '../config';
 import { earlierShareOf, riderShareFor } from '../lib/commission';
 import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
-import { UNPAID, assignRider, payFacts } from '../lib/orderPayment';
+import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -133,6 +133,8 @@ router.get(
           priority: d.createdAt < tenMinAgo ? 'Urgent' : 'Waiting',
           // false: the customer pays once a rider has accepted (nothing has been charged yet)
           paid: payFacts(d).paid,
+          // true: the customer pays the rider on delivery, not the app
+          payRider: payFacts(d).payRider,
         })),
         counts: { pending, available: availableRiders, active, delayed },
         liveDeliveries: live.map((d) => ({
@@ -267,6 +269,8 @@ router.get(
           // `paid: false` on an order that is still open means nothing has been charged for it yet.
           paid: payFacts(d).paid,
           awaitingPayment: payFacts(d).awaitingPayment,
+          // true: the customer pays the rider on delivery, by cash or transfer, not the app
+          payRider: payFacts(d).payRider,
         })),
       },
     });
@@ -295,7 +299,7 @@ router.get(
         include: {
           deliveries: {
             // Not orders still to be paid for: they are not spend.
-            where: { status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] }, NOT: UNPAID },
+            where: { status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] }, NOT: NOT_PAID_YET },
             select: { totalFee: true, createdAt: true },
             orderBy: { createdAt: 'desc' },
           },
@@ -1017,7 +1021,7 @@ router.get(
     const [recent, totalRiders, totalCustomers, totalDeliveries] = await Promise.all([
       prisma.delivery.findMany({
         // Not orders still to be paid for: the chart's revenue is money that came in.
-        where: { createdAt: { gte: sixMonthsAgo }, status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] }, NOT: UNPAID },
+        where: { createdAt: { gte: sixMonthsAgo }, status: { notIn: ['DRAFT', 'PENDING_PAYMENT'] }, NOT: NOT_PAID_YET },
         select: { createdAt: true, totalFee: true, deliveredAt: true, status: true },
       }),
       prisma.riderProfile.count(),

@@ -15,9 +15,10 @@
  *  - Pay before delivery with the wallet: the fee is taken at once (`payDeliveryFromWallet`), and
  *    comes back to the wallet if the order is cancelled (`refundToWallet`).
  *
- * "Pay after delivery" is NOT a wallet matter (the designer, 10 Dec 2026): the customer pays the
- * rider directly, by cash or transfer, and the company's commission is taken from the rider's wallet.
- * Nothing here holds or charges customer money for it.
+ * "Pay after delivery" is NOT a matter for the customer's wallet (the designer, 10 Dec 2026): the
+ * customer pays the rider directly, by cash or transfer, and the company's commission is taken from
+ * the RIDER's wallet (lib/riderWallet.ts, which keeps its money in the same two tables and uses the
+ * top-up and history code here). Nothing here holds or charges customer money for it.
  *
  * Every movement has one row in `wallet_entries`. A delivery's rows have fixed references
  * (WPAY_<id>, WREF_<id>), so the database itself refuses to charge or refund one delivery twice.
@@ -33,13 +34,9 @@ import { emitNotification } from '../socket';
 export const AFTER_DELIVERY = 'AFTER_DELIVERY';
 export const BEFORE_DELIVERY = 'BEFORE_DELIVERY';
 /**
- * "Pay after delivery": the customer pays the rider directly, by cash or transfer, and the
- * company's commission comes out of the rider's wallet. That needs the rider wallet, which is not
- * built yet: an order delivered that way today would pay no commission. So it is closed, the app
- * is told so (it shows the choice as "Coming soon"), and nothing here accepts it. Open it only
- * together with the rider-wallet work.
+ * "Pay after delivery" is open only when config.payRider is on. While it is not, the app is told so
+ * (it shows the choice as "Coming soon") and such an order is refused with this.
  */
-export const PAY_RIDER_OPEN = false;
 export const PAY_RIDER_CLOSED_MESSAGE = 'Paying the rider directly is not open yet. Please choose Pay Before Delivery for now.';
 /** `Payment.metadata.source` of a payment made with wallet money (the method is WALLET, as for coupons). */
 export const FUNDED = 'FUNDED';
@@ -105,13 +102,13 @@ export async function walletSummary(userId: string) {
       label: defaultLabel(wallet.defaultTiming, wallet.defaultMethod),
     },
     topUp: { min: config.customerWallet.minTopUp, max: config.customerWallet.maxTopUp, quickAmounts: QUICK_AMOUNTS },
-    payAfterDelivery: { open: PAY_RIDER_OPEN },
+    payAfterDelivery: { open: config.payRider.enabled },
   };
 }
 
 export async function saveDefaultPayment(userId: string, timing: string, method?: string | null) {
   // Paying after delivery is paying the rider directly: there is no method to choose in the app.
-  if (timing === AFTER_DELIVERY && !PAY_RIDER_OPEN) throw new AppError(PAY_RIDER_CLOSED_MESSAGE, 400);
+  if (timing === AFTER_DELIVERY && !config.payRider.enabled) throw new AppError(PAY_RIDER_CLOSED_MESSAGE, 400);
   const chosen = timing === AFTER_DELIVERY ? null : method;
   if (timing !== AFTER_DELIVERY && !chosen) throw new AppError('Choose how you would like to pay.', 400);
   await prisma.fundedWallet.upsert({
@@ -205,11 +202,13 @@ export async function creditTopUp(reference: string, paidNaira?: number): Promis
   });
   if (!credited) return 'already';
 
+  // A rider's wallet page is a different screen from a customer's.
+  const owner = await prisma.user.findUnique({ where: { id: entry.userId }, select: { role: true } }).catch(() => null);
   emitNotification(entry.userId, {
     type: 'PAYMENT',
     title: 'Wallet credited',
     body: `Your deposit of ${naira(amount)} has been credited in your wallet.`,
-    data: { action: { label: 'Open wallet', variant: 'purple', route: '/(tabs)/wallet' } },
+    data: { action: { label: 'Open wallet', variant: 'purple', route: owner?.role === 'RIDER' ? '/rider/wallet' : '/(tabs)/wallet' } },
   }).catch(() => {});
   return 'credited';
 }
@@ -305,19 +304,25 @@ export async function refundToWallet(payment: { id: string; deliveryId: string; 
 
 function describe(e: { kind: string; status: string; amount: number; orderTag: string | null }) {
   const order = e.orderTag ? ` ${e.orderTag}` : '';
+  if (e.kind === 'FEE') return { title: 'Fee Deducted', description: `A commission of ${naira(e.amount)} for trip${order} has been deducted from your wallet` };
   if (e.kind === 'REFUND') return { title: 'Refund', description: `${naira(e.amount)} for delivery${order} has been returned to your wallet` };
   if (e.status === 'FAILED') return { title: 'Deposit failed', description: `Your deposit of ${naira(e.amount)} did not go through. Nothing was added to your wallet` };
   return { title: 'Deposit', description: `Your deposit of ${naira(e.amount)} has been credited in your wallet` };
 }
 
 /**
- * Newest first: deposits (also the ones that failed) and refunds. Payments for deliveries are left
- * out on purpose (the designer, 10 Dec 2026): they are on the Deliveries page already.
+ * Newest first: deposits (also the ones that failed) and refunds. A customer's payments for
+ * deliveries are left out on purpose (the designer, 10 Dec 2026): they are on the Deliveries page
+ * already. A rider's history also has the commissions taken ("Fee Deducted"), as their design shows.
  */
-export async function walletHistory(userId: string, page = 1, limit = 30) {
+export async function walletHistory(userId: string, page = 1, limit = 30, role: 'CUSTOMER' | 'RIDER' = 'CUSTOMER') {
   const where: Prisma.WalletEntryWhereInput = {
     userId,
-    OR: [{ kind: 'DEPOSIT', status: { in: ['SUCCESS', 'FAILED'] } }, { kind: 'REFUND', status: 'SUCCESS' }],
+    OR: [
+      { kind: 'DEPOSIT', status: { in: ['SUCCESS', 'FAILED'] } },
+      { kind: 'REFUND', status: 'SUCCESS' },
+      ...(role === 'RIDER' ? [{ kind: 'FEE', status: 'SUCCESS' }] : []),
+    ],
   };
   const [rows, total] = await Promise.all([
     prisma.walletEntry.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * limit, take: limit }),

@@ -1,6 +1,7 @@
 import prisma from './prisma';
 import { config } from '../config';
 import { isFunded, refundToWallet } from './customerWallet';
+import { isPayRider } from './payMarks';
 
 /** 'wallet' is the COUPON balance (the name older apps know); 'walletBalance' is money the customer paid into their wallet. */
 export type RefundOutcome = 'none' | 'wallet' | 'walletBalance' | 'paystack' | 'failed';
@@ -14,6 +15,8 @@ export type RefundOutcome = 'none' | 'wallet' | 'walletBalance' | 'paystack' | '
 export async function refundDeliveryPayment(deliveryId: string): Promise<RefundOutcome> {
   const payment = await prisma.payment.findUnique({ where: { deliveryId } });
   if (!payment || payment.status !== 'SUCCESS') return 'none';
+  // The customer paid the rider for this one. The company never held that money: nothing to send back.
+  if (isPayRider({ payment })) return 'none';
 
   if (payment.method === 'WALLET' && isFunded(payment)) {
     return (await refundToWallet(payment)) ? 'walletBalance' : 'none';
