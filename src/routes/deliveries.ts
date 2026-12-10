@@ -13,6 +13,7 @@ import { config } from '../config';
 import { submitRating } from '../lib/ratings';
 import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
 import { MAP_FRESH_FOR, isOnDelivery, positionOf } from '../lib/riderPosition';
+import { AFTER_DELIVERY, FUNDED, PAY_RIDER_CLOSED_MESSAGE, PAY_RIDER_OPEN, isFunded } from '../lib/customerWallet';
 import { z } from 'zod';
 
 const router = Router();
@@ -91,6 +92,14 @@ router.post(
     const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
     const estimatedMinutes = estimateDeliveryTime(distanceKm);
 
+    // "Pay after delivery" (the customer pays the rider directly) is closed until the rider wallet
+    // exists: see PAY_RIDER_OPEN. Even when it opens, the order path for it has still to be written,
+    // so it is refused here either way.
+    if (data.payTiming === AFTER_DELIVERY) {
+      throw new AppError(PAY_RIDER_OPEN ? 'Paying the rider directly is not ready yet. Please choose Pay Before Delivery for now.' : PAY_RIDER_CLOSED_MESSAGE, 400);
+    }
+    // WALLET_BALANCE is wallet money; it is stored as method WALLET with a mark (WALLET alone is the coupon balance).
+    const walletMoney = data.paymentMethod === 'WALLET_BALANCE';
     // Rider first, then pay: only when the app asks for it (1.1.16 and later) and it is switched on.
     // Such an order costs nothing to make and calls riders at once, so one customer may only have
     // a few of them open.
@@ -170,9 +179,9 @@ router.post(
                 create: {
                   userId: customerId,
                   amount: fee.totalFee - discountAmount,
-                  method: data.paymentMethod ?? 'CARD',
+                  method: walletMoney ? 'WALLET' : data.paymentMethod ?? 'CARD',
                   status: 'PENDING',
-                  metadata: { timing: AFTER_RIDER },
+                  metadata: walletMoney ? { timing: AFTER_RIDER, source: FUNDED } : { timing: AFTER_RIDER },
                 },
               },
             }
@@ -455,7 +464,7 @@ router.get(
       ...rest,
       ...payFacts(delivery),
       // What the customer chose to pay with when making the order, to offer it first.
-      paymentMethod: payment?.method ?? null,
+      paymentMethod: payment ? (payment.method === 'WALLET' && isFunded(payment) ? 'WALLET_BALANCE' : payment.method) : null,
       // Read by app versions before 1.1.15, which drew a "You" pin there. Always empty now.
       liveRiderLat: null,
       liveRiderLng: null,

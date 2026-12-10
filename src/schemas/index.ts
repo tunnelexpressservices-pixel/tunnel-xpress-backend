@@ -105,7 +105,11 @@ export const createDeliverySchema = z.object({
   // The server decides (PAY_AFTER_RIDER); the order it returns says which way it went.
   payAfterRider: z.boolean().optional(),
   // How the customer means to pay, when they have already chosen. Can still be changed at payment.
-  paymentMethod: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET']).optional(),
+  // WALLET is the coupon balance (its name in every app version); WALLET_BALANCE is money paid in.
+  paymentMethod: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET', 'WALLET_BALANCE']).optional(),
+  // "Pay after delivery": the customer pays the rider directly, by cash or transfer. Refused until the
+  // rider wallet exists (see the create route). Left out, the order is paid for in the app as before.
+  payTiming: z.enum(['AFTER_DELIVERY']).optional(),
 });
 
 export const rateDeliverySchema = z.object({
@@ -117,12 +121,29 @@ export const rateDeliverySchema = z.object({
 
 export const initPaymentSchema = z.object({
   deliveryId: z.string().uuid(),
-  method: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET']).default('CARD'),
+  method: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET', 'WALLET_BALANCE']).default('CARD'),
   savedCardId: z.string().uuid().optional(),
 });
 
 export const verifyPaymentSchema = z.object({
   reference: z.string().min(1, 'Payment reference is required'),
+});
+
+// ─── CUSTOMER WALLET ────────────────────────────────────
+
+export const walletTopUpSchema = z.object({
+  // Whole naira. The least and the most are checked against the server's settings.
+  amount: z.number({ invalid_type_error: 'Enter an amount' }).int('Enter a whole amount in naira').positive('Enter an amount'),
+  method: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'USSD']),
+});
+
+export const walletVerifySchema = z.object({
+  reference: z.string().min(1, 'Reference is required'),
+});
+
+export const walletDefaultPaymentSchema = z.object({
+  timing: z.enum(['AFTER_DELIVERY', 'BEFORE_DELIVERY']),
+  method: z.enum(['WALLET_BALANCE', 'CARD', 'BANK_TRANSFER', 'OPAY', 'COUPON']).optional(),
 });
 
 // ─── LOCATION ───────────────────────────────────────────

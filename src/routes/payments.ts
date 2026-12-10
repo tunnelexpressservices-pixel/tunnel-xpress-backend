@@ -11,6 +11,7 @@ import { applyTransferStatus } from '../lib/withdrawals';
 import { FAKE_PAYMENTS, chargeAuthorization, chargeBankTransfer, initializePaystackTransaction, verifyPaystackTransaction } from '../lib/paystackCharges';
 import { isAwaitingPayment, isUnpaid, settlePaid } from '../lib/orderPayment';
 import { refundDeliveryPayment } from '../lib/refunds';
+import { creditTopUp, isTopUpRef, payDeliveryFromWallet, requireWallet } from '../lib/customerWallet';
 
 const router = Router();
 
@@ -81,6 +82,19 @@ router.post(
         // The order stopped waiting for money in the same moment (cancelled, say): give it straight back.
         await refundDeliveryPayment(deliveryId);
         throw new AppError('This order is no longer waiting for payment. Nothing was taken from your coupon balance.', 409);
+      }
+      return res.json({ success: true, data: { payment: paid, requiresAction: false, reference } });
+    }
+
+    // ─── WALLET BALANCE ─────────────────────────────────
+    // Paid from money the customer has put in their wallet (lib/customerWallet.ts). No Paystack.
+    if (method === 'WALLET_BALANCE') {
+      requireWallet();
+      const paid = await payDeliveryFromWallet(delivery, reference);
+      if (!paid) throw new AppError('Your wallet balance is not enough for this delivery. Add money to your wallet, or choose another payment method.', 400);
+      if ((await settlePaid(deliveryId)) === 'stray') {
+        await refundDeliveryPayment(deliveryId);
+        throw new AppError('This order is no longer waiting for payment. The money is back in your wallet.', 409);
       }
       return res.json({ success: true, data: { payment: paid, requiresAction: false, reference } });
     }
@@ -459,6 +473,10 @@ export async function handlePaystackWebhook(req: Request, res: Response) {
         // here after the customer has closed the app. Money for an order that is no longer waiting
         // for it (cancelled, say) is reported to the admins; a person decides about the refund.
         if (confirmed.count === 1) await settlePaid(payment.deliveryId);
+      } else if (isTopUpRef(reference)) {
+        // Not a delivery payment: a wallet top-up. Credited once only. (Only top-up references are
+        // looked up, so other messages never touch the wallet tables.)
+        await creditTopUp(reference, typeof event.data.amount === 'number' ? event.data.amount / 100 : undefined);
       }
     } catch (e) {
       // Paystack sends the message again after a failure.

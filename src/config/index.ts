@@ -73,6 +73,16 @@ export const config = {
     findRiderMinutes: wholeNumber('FIND_RIDER_MINUTES', 30, 5, 24 * 60),
   },
 
+  // The customer wallet: money a customer pays in and spends on deliveries (lib/customerWallet.ts).
+  // OFF unless CUSTOMER_WALLET=on. It keeps customers' money in two new tables, and the old Render
+  // service (see lib/schemaGuard.ts) deletes everything newer than its own schema each time it wakes.
+  // Switch it on only once that service is gone.
+  customerWallet: {
+    enabled: process.env.CUSTOMER_WALLET === 'on',
+    minTopUp: wholeNumber('WALLET_MIN_TOPUP_NGN', 100, 50, 100_000),
+    maxTopUp: wholeNumber('WALLET_MAX_TOPUP_NGN', 500_000, 1_000, 10_000_000),
+  },
+
   // The company's cut of each delivery fee, in percent; the rider keeps the rest. It applies to deliveries
   // completed from now on: what a rider earned on an earlier delivery is recorded and never recalculated.
   commissionPercent: wholeNumber('COMMISSION_PERCENT', 10, 0, 50),

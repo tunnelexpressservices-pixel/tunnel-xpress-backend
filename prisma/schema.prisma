@@ -120,6 +120,8 @@ model User {
   supportChats   SupportChat[]
   riderProfile   RiderProfile?
   wallet         Wallet?
+  fundedWallet   FundedWallet?
+  walletEntries  WalletEntry[]
 
   @@map("users")
 }
@@ -468,6 +470,54 @@ model Wallet {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("wallets")
+}
+
+// ─── CUSTOMER WALLET (money paid in) ────────────────────
+// Money a customer has paid in to spend on deliveries. It is kept apart from `Wallet` above, which is
+// the coupon balance (referral rewards and coupon refunds): the app shows and spends the two separately.
+// New tables only, and no new columns on older tables: see lib/schemaGuard.ts for why.
+
+model FundedWallet {
+  id       String @id @default(uuid())
+  userId   String @unique
+  balance  Float  @default(0)
+
+  // The customer's saved choice for new orders. Null until they save one.
+  // AFTER_DELIVERY: the customer pays the rider directly (cash or transfer). BEFORE_DELIVERY: in the app.
+  defaultTiming String? // AFTER_DELIVERY | BEFORE_DELIVERY
+  defaultMethod String? // WALLET_BALANCE | CARD | BANK_TRANSFER | OPAY | COUPON
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("funded_wallets")
+}
+
+// Every movement of a customer's wallet money. One row per top-up, per delivery paid for, per refund.
+model WalletEntry {
+  id         String  @id @default(uuid())
+  userId     String
+  kind       String  // DEPOSIT | PAYMENT | REFUND
+  // PENDING: a top-up that is not confirmed yet. SUCCESS: done. FAILED: a top-up that did not go through.
+  status     String  @default("PENDING")
+  amount     Float
+  method     String? // top-ups: CARD | BANK_TRANSFER | OPAY | USSD
+  // Top-ups: the Paystack reference. Deliveries: WPAY_<delivery id> / WREF_<delivery id>, so one
+  // delivery can only ever be charged once and refunded once.
+  reference  String  @unique
+  deliveryId String?
+  orderTag   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([deliveryId])
+  @@map("wallet_entries")
 }
 
 model Coupon {
