@@ -103,6 +103,9 @@ app.get('/api/health', (_req, res) => {
     success: true,
     message: 'Tunnel Express API is running',
     env: config.env,
+    // Which of the new payment features are open (no secrets: the app shows the same to everyone).
+    wallet: config.customerWallet.enabled,
+    payRider: config.payRider.enabled,
     timestamp: new Date().toISOString(),
   });
 });

@@ -74,21 +74,21 @@ export const config = {
   },
 
   // The customer wallet: money a customer pays in and spends on deliveries (lib/customerWallet.ts).
-  // OFF unless CUSTOMER_WALLET=on. It keeps customers' money in two new tables, and the old Render
-  // service (see lib/schemaGuard.ts) deletes everything newer than its own schema each time it wakes.
-  // Switch it on only once that service is gone.
+  // ON since 2026-12-11 (the old Render services that deleted newer tables are retired or deleted).
+  // Set CUSTOMER_WALLET=off on the server to close it again: the app then says "not open yet".
   customerWallet: {
-    enabled: process.env.CUSTOMER_WALLET === 'on',
+    enabled: process.env.CUSTOMER_WALLET !== 'off',
     minTopUp: wholeNumber('WALLET_MIN_TOPUP_NGN', 100, 50, 100_000),
     maxTopUp: wholeNumber('WALLET_MAX_TOPUP_NGN', 500_000, 1_000, 10_000_000),
   },
 
   // "Pay after delivery": the customer pays the rider directly (cash or transfer) and the company's
   // commission is taken from the rider's prepaid wallet when the order is delivered
-  // (lib/riderWallet.ts). OFF unless PAY_RIDER=on, and only with the wallet on: the rider wallet
-  // lives in the same two tables. While it is off, riders have no wallet and no such order is taken.
+  // (lib/riderWallet.ts). ON since 2026-12-11, and only with the wallet on: the rider wallet lives
+  // in the same two tables. Set PAY_RIDER=off to close it: riders then have no wallet and no such
+  // order is taken.
   payRider: {
-    enabled: process.env.PAY_RIDER === 'on' && process.env.CUSTOMER_WALLET === 'on',
+    enabled: process.env.PAY_RIDER !== 'off' && process.env.CUSTOMER_WALLET !== 'off',
     // Below this the rider's app says "Wallet balance is low". (What a rider needs to accept an
     // order is that order's commission, whatever this is set to.)
     lowBalance: wholeNumber('RIDER_WALLET_LOW_NGN', 500, 0, 100_000),
