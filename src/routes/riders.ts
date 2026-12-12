@@ -415,11 +415,16 @@ router.post(
       return res.json({ success: true, data: { id: delivery.id, status: 'DELIVERED' } });
     }
     // Three wrong guesses and this code is finished: the rider sends the customer a new one.
-    if (delivery.codeAttempts >= MAX_CODE_TRIES) throw new AppError(NO_TRIES_LEFT, 429);
+    // The try is counted BEFORE the code is looked at, in one statement, so guesses sent at the same
+    // moment cannot each find "none used yet": only three ever reach the comparison below.
+    const counted = await prisma.delivery.updateMany({
+      where: { id: delivery.id, codeAttempts: { lt: MAX_CODE_TRIES } },
+      data: { codeAttempts: { increment: 1 } },
+    });
+    if (!counted.count) throw new AppError(NO_TRIES_LEFT, 429);
     if (!delivery.dropoffCode || code !== delivery.dropoffCode) {
-      const tries = delivery.codeAttempts + 1;
-      await prisma.delivery.update({ where: { id: delivery.id }, data: { codeAttempts: tries } });
-      const left = MAX_CODE_TRIES - tries;
+      const now = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: { codeAttempts: true } });
+      const left = Math.max(0, MAX_CODE_TRIES - (now?.codeAttempts ?? MAX_CODE_TRIES));
       throw new AppError(left > 0 ? `That code is incorrect. Ask the customer to confirm it. ${left} ${left === 1 ? 'try' : 'tries'} left.` : NO_TRIES_LEFT, left > 0 ? 400 : 429);
     }
 
