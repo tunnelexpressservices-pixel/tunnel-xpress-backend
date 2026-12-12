@@ -5,7 +5,9 @@ import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { validate } from '../middleware/validate';
-import { updateProfileSchema, updateSettingsSchema } from '../schemas';
+import { emailConfirmSchema, emailStartSchema, updateProfileSchema, updateSettingsSchema } from '../schemas';
+import { createOTP, verifyOTP } from '../lib/otp';
+import { sendOtpEmail } from '../lib/email';
 
 const router = Router();
 
@@ -59,6 +61,51 @@ router.get(
     if (!user) throw new AppError('User not found', 404);
 
     res.json({ success: true, data: user });
+  })
+);
+
+// ─── ADD OR CHANGE THE ACCOUNT'S EMAIL ──────────────────
+// An email goes onto an account only once its owner has typed the code sent to it: an address
+// nobody has proved is theirs must never become a way into the account (it could be used to
+// reset the password). The same two steps serve "Verify Account" (a phone-only account gaining an
+// email and a first password) and changing the email from the profile.
+
+router.post(
+  '/email/start',
+  validate(emailStartSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const email = (req.body.email as string).trim().toLowerCase();
+    const taken = await prisma.user.findFirst({ where: { email, NOT: { id: req.user!.userId } }, select: { id: true } });
+    if (taken) throw new AppError('That email is already on another account.', 409);
+    const code = await createOTP(email);
+    if (!(await sendOtpEmail(email, code)).sent) throw new AppError("We couldn't send your verification code. Please try again in a moment.", 502);
+    res.json({ success: true, message: 'A code has been sent to that email.' });
+  })
+);
+
+router.post(
+  '/email/confirm',
+  validate(emailConfirmSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const email = (req.body.email as string).trim().toLowerCase();
+    const password: string | undefined = req.body.password;
+    if (!(await verifyOTP(email, req.body.code))) throw new AppError('Invalid or expired OTP', 400);
+
+    const taken = await prisma.user.findFirst({ where: { email, NOT: { id: req.user!.userId } }, select: { id: true } });
+    if (taken) throw new AppError('That email is already on another account.', 409);
+
+    const me = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { passwordHash: true } });
+    if (!me) throw new AppError('User not found', 404);
+    // A first password may be set here (an account made with a phone number has none). An account
+    // that already has one keeps it: changing it asks for the current one (PATCH /users/password).
+    const firstPassword = password && !me.passwordHash ? await bcrypt.hash(password, 12) : null;
+
+    const user = await prisma.user.update({
+      where: { id: req.user!.userId },
+      data: { email, isEmailVerified: true, ...(firstPassword ? { passwordHash: firstPassword } : {}) },
+      select: { id: true, email: true, phone: true, firstName: true, lastName: true, avatarUrl: true, isEmailVerified: true, isPhoneVerified: true },
+    });
+    res.json({ success: true, data: { ...user, passwordSet: !!firstPassword } });
   })
 );
 

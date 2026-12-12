@@ -161,12 +161,14 @@ router.post(
         pickupLng: data.pickupLng,
         pickupContactName: data.pickupContactName,
         pickupContactPhone: data.pickupContactPhone,
+        pickupAltPhone: data.pickupAltPhone,
         pickupNote: data.pickupNote,
         dropoffAddress: data.dropoffAddress,
         dropoffLat: data.dropoffLat,
         dropoffLng: data.dropoffLng,
         dropoffContactName: data.dropoffContactName,
         dropoffContactPhone: data.dropoffContactPhone,
+        dropoffAltPhone: data.dropoffAltPhone,
         dropoffNote: data.dropoffNote,
         packageName: data.packageName,
         packageDescription: data.packageDescription,
@@ -444,6 +446,10 @@ router.get(
         packageImageUrl: true,
         pickupContactPhone: true,
         dropoffContactPhone: true,
+        pickupAltPhone: true,
+        dropoffAltPhone: true,
+        pickupNote: true,
+        dropoffNote: true,
         assignedAt: true,
         pickedUpAt: true,
         createdAt: true,
@@ -505,6 +511,8 @@ router.get(
     if (waiting && isRider) {
       data.pickupContactPhone = null;
       data.dropoffContactPhone = null;
+      data.pickupAltPhone = null;
+      data.dropoffAltPhone = null;
       if (data.customer) data.customer = { ...data.customer, phone: null };
     }
 

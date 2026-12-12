@@ -56,6 +56,8 @@ const ORDER_SELECT = {
   dropoffLng: true,
   dropoffContactName: true,
   dropoffContactPhone: true,
+  pickupAltPhone: true,
+  dropoffAltPhone: true,
   // The landmark the customer gave for each end.
   pickupNote: true,
   dropoffNote: true,
@@ -87,7 +89,7 @@ function forRider(order: OrderRow, earned?: number) {
   // Until the order is paid for nobody is given anybody's number: the rider has not set off, and the
   // customer's rider is likewise shown without one (routes/deliveries.ts). They can use the in-app chat.
   const shown = isUnpaid(order)
-    ? { ...rest, pickupContactPhone: null, dropoffContactPhone: null, customer: rest.customer ? { ...rest.customer, phone: null } : rest.customer }
+    ? { ...rest, pickupContactPhone: null, dropoffContactPhone: null, pickupAltPhone: null, dropoffAltPhone: null, customer: rest.customer ? { ...rest.customer, phone: null } : rest.customer }
     : rest;
   const riderShare = earned ?? riderShareFor(order);
   // An order the customer pays the rider for: the rider collects the whole fee, and our commission
@@ -146,7 +148,10 @@ router.get(
     const shown = orders
       .filter((o) => !isPayRider(o) || takes)
       .map((o) => {
-        const row = forRider(o);
+        // A request nobody has accepted: a rider browsing it is given no phone numbers. They come
+        // with the order once it is theirs (and paid for).
+        const row = { ...forRider(o), pickupContactPhone: null, dropoffContactPhone: null, pickupAltPhone: null, dropoffAltPhone: null };
+        if (row.customer) row.customer = { ...row.customer, phone: null };
         const short = isPayRider(o) && standing ? Math.max(0, commissionOf(o.totalFee) - Math.max(0, standing.available)) : 0;
         return { ...row, canAccept: short === 0, blocked: short > 0 ? ('WALLET_LOW' as const) : null, shortBy: short > 0 ? short : null };
       });
@@ -282,6 +287,7 @@ router.post(
       DELIVERED: { title: 'Delivered', body: 'Your package has been delivered successfully.' },
     };
     if (notif[expected]) emitNotification(delivery.customerId, { type: 'ORDER', ...notif[expected], data: { deliveryId: delivery.id } });
+    tellRider(req.user!.userId, expected, delivery, earned);
 
     // Read after the steps above, so the answer has what they changed (paid, once the commission is taken).
     const updated = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: ORDER_SELECT });
@@ -309,6 +315,59 @@ router.post(
 );
 
 // ─── VERIFY DROPOFF CODE → COMPLETE DELIVERY ────────────
+// The rider's own record of the steps of a delivery, for their notifications list (Figma "Rider App
+// (Notifications History Flow)": "Pickup confirmed", "Delivery completed"). `forRider` tells the
+// app these are the rider's notices, so their buttons lead to the rider's screens.
+function tellRider(userId: string, step: string, delivery: { id: string; orderTag: string }, earned?: number | null) {
+  if (step === 'PICKED_UP') {
+    emitNotification(userId, { type: 'ORDER', title: 'Pickup confirmed', body: `You have picked up ${delivery.orderTag}. Head to the drop-off.`, data: { deliveryId: delivery.id, forRider: true } });
+  } else if (step === 'DELIVERED') {
+    const money = earned ? ` ₦${Math.round(earned).toLocaleString()} has been added to your earnings.` : '';
+    emitNotification(userId, { type: 'ORDER', title: 'Delivery completed', body: `You have delivered ${delivery.orderTag}.${money}`, data: { deliveryId: delivery.id, forRider: true } });
+  }
+}
+
+// A four-digit code could be guessed in a few thousand tries, so only three are allowed per code.
+const MAX_CODE_TRIES = 3;
+const MAX_CODE_RESENDS = 5;
+const CODE_RESEND_GAP_MS = 30 * 1000;
+const NO_TRIES_LEFT = 'No tries left for this code. Send the customer a new code and ask them for it.';
+
+// The rider asks for a new drop-off code to be sent to the customer (Figma "Resend Unique Code to
+// Customer"). The old code stops working, the customer is told the new one, and the rider's three
+// tries start again.
+router.post(
+  '/orders/:id/resend-code',
+  asyncHandler(async (req: Request, res: Response) => {
+    const profile = await getRiderProfile(req.user!.userId);
+    if (!profile) throw new AppError('Not a rider account', 403);
+    const delivery = await prisma.delivery.findUnique({ where: { id: String(req.params.id) } });
+    if (!delivery) throw new AppError('Order not found', 404);
+    if (delivery.riderId !== profile.id) throw new AppError('This is not your order', 403);
+    if (!['RIDER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT'].includes(delivery.status)) throw new AppError('This order is no longer active.', 400);
+    if (delivery.codeResends >= MAX_CODE_RESENDS) throw new AppError('No more codes can be sent for this order. Please contact support.', 429);
+    const since = delivery.codeSentAt ? Date.now() - delivery.codeSentAt.getTime() : Infinity;
+    if (since < CODE_RESEND_GAP_MS) {
+      throw new AppError(`A code was sent a moment ago. You can send another in ${Math.ceil((CODE_RESEND_GAP_MS - since) / 1000)} seconds.`, 429);
+    }
+
+    const dropoffCode = generateCode();
+    await prisma.delivery.update({
+      where: { id: delivery.id },
+      data: { dropoffCode, codeAttempts: 0, codeResends: { increment: 1 }, codeSentAt: new Date() },
+    });
+    emitNotification(delivery.customerId, {
+      type: 'ORDER',
+      title: 'New delivery code',
+      body: `Your rider asked for a new code for ${delivery.orderTag}. Your delivery code is now ${dropoffCode}. Give it to the rider only when your package is in your hands.`,
+      data: { deliveryId: delivery.id },
+    });
+    // The customer's open screens show the code: tell them to load it again.
+    emitDeliveryStatus(delivery.id, delivery.status);
+    res.json({ success: true, data: { triesLeft: MAX_CODE_TRIES, resendsLeft: MAX_CODE_RESENDS - delivery.codeResends - 1, waitSeconds: CODE_RESEND_GAP_MS / 1000 } });
+  })
+);
+
 router.post(
   '/orders/:id/verify-code',
   asyncHandler(async (req: Request, res: Response) => {
@@ -346,6 +405,7 @@ router.post(
       if (picked.count) {
         emitDeliveryStatus(delivery.id, 'PICKED_UP');
         emitNotification(delivery.customerId, { type: 'ORDER', title: 'Package Picked Up', body: 'Your package has been picked up and is on its way.', data: { deliveryId: delivery.id } });
+        tellRider(req.user!.userId, 'PICKED_UP', delivery);
       }
       return res.json({ success: true, data: forRider(updated!) });
     }
@@ -354,8 +414,13 @@ router.post(
     if (delivery.status === 'DELIVERED') {
       return res.json({ success: true, data: { id: delivery.id, status: 'DELIVERED' } });
     }
+    // Three wrong guesses and this code is finished: the rider sends the customer a new one.
+    if (delivery.codeAttempts >= MAX_CODE_TRIES) throw new AppError(NO_TRIES_LEFT, 429);
     if (!delivery.dropoffCode || code !== delivery.dropoffCode) {
-      throw new AppError('That code is incorrect. Ask the customer to confirm it.', 400);
+      const tries = delivery.codeAttempts + 1;
+      await prisma.delivery.update({ where: { id: delivery.id }, data: { codeAttempts: tries } });
+      const left = MAX_CODE_TRIES - tries;
+      throw new AppError(left > 0 ? `That code is incorrect. Ask the customer to confirm it. ${left} ${left === 1 ? 'try' : 'tries'} left.` : NO_TRIES_LEFT, left > 0 ? 400 : 429);
     }
 
     // Only one request completes the delivery. The code sent twice in the same moment: the second
@@ -381,6 +446,7 @@ router.post(
 
     emitDeliveryStatus(delivery.id, 'DELIVERED');
     emitNotification(delivery.customerId, { type: 'ORDER', title: 'Delivered', body: 'Your package has been delivered successfully.', data: { deliveryId: delivery.id } });
+    tellRider(req.user!.userId, 'DELIVERED', delivery, earning.amount);
 
     const updated = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: ORDER_SELECT });
     res.json({ success: true, data: forRider(updated!, earning.amount) });

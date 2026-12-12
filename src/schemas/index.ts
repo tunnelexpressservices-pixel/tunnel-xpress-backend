@@ -73,6 +73,17 @@ export const updateProfileSchema = z.object({
   email: z.string().email().optional(),
 });
 
+/** Adding or changing the account's email: ask for a code, then confirm it (and a first password). */
+export const emailStartSchema = z.object({
+  email: z.string().trim().email('Invalid email address'),
+});
+
+export const emailConfirmSchema = z.object({
+  email: z.string().trim().email('Invalid email address'),
+  code: z.string().length(6),
+  password: z.string().min(8, 'Password must be at least 8 characters').optional(),
+});
+
 export const updateSettingsSchema = z.object({
   pushNotifications: z.boolean().optional(),
   emailNotifications: z.boolean().optional(),
@@ -90,6 +101,7 @@ export const createDeliverySchema = z.object({
   pickupLng: z.number(),
   pickupContactName: z.string().optional(),
   pickupContactPhone: z.string().optional(),
+  pickupAltPhone: z.string().max(20).optional(),
   pickupNote: z.string().optional(),
 
   dropoffAddress: z.string().min(1, 'Dropoff address is required'),
@@ -97,6 +109,7 @@ export const createDeliverySchema = z.object({
   dropoffLng: z.number(),
   dropoffContactName: z.string().optional(),
   dropoffContactPhone: z.string().optional(),
+  dropoffAltPhone: z.string().max(20).optional(),
   dropoffNote: z.string().optional(),
 
   packageName: z.string().min(1, 'Package name is required'),

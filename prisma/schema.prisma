@@ -375,6 +375,8 @@ model Delivery {
   pickupLng       Float
   pickupContactName  String?
   pickupContactPhone String?
+  // A second number to call at this end, when the customer gave one.
+  pickupAltPhone  String?
   pickupNote      String?
 
   // Dropoff
@@ -383,6 +385,7 @@ model Delivery {
   dropoffLng      Float
   dropoffContactName  String?
   dropoffContactPhone String?
+  dropoffAltPhone String?
   dropoffNote     String?
 
   // Package
@@ -418,6 +421,12 @@ model Delivery {
   // Hand-off verification codes (rider must enter these at pickup/dropoff)
   pickupCode       String?
   dropoffCode      String?
+  // Wrong guesses at the drop-off code since it was last issued: after MAX_CODE_TRIES the rider
+  // must send the customer a new code (which sets this back to zero). Stops a four-digit code
+  // being guessed. `codeResends` and `codeSentAt` limit how often a new one can be asked for.
+  codeAttempts     Int       @default(0)
+  codeResends      Int       @default(0)
+  codeSentAt       DateTime?
 
   // Riders who declined this request (excluded from their available list)
   declinedRiderIds String[]      @default([])
