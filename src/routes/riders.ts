@@ -16,7 +16,7 @@ import { emitDeliveryStatus, emitNotification } from '../socket';
 import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
 import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { riderShareFor, riderShareOf } from '../lib/commission';
-import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace } from '../lib/riderPosition';
+import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace, kmBetween } from '../lib/riderPosition';
 import { isUnpaid, assignRider, isAwaitingPayment, payFacts } from '../lib/orderPayment';
 import { chargeCommission, commissionOf, earningMark, isPayRider, riderStanding, takesPayRider } from '../lib/riderWallet';
 
@@ -671,6 +671,40 @@ const locationLimiter = rateLimit({
   message: { success: false, message: 'Too many position updates. Please slow down.' },
 });
 
+/** How close to the drop-off (km, straight line) the rider is when the customer is told "arrives soon". */
+const ARRIVING_WITHIN_KM = 1;
+const ARRIVING_TITLE = 'Rider arrives soon';
+
+/**
+ * "Rider arrives soon": told to the customer once per delivery, the first time the rider carrying
+ * their package reports a position close to the drop-off. The notice itself is the record that it
+ * was said, so nothing new is stored on the order.
+ */
+async function tellCustomerRiderIsNear(riderId: string, lat: number, lng: number): Promise<void> {
+  const carrying = await prisma.delivery.findMany({
+    where: { riderId, status: { in: ['PICKED_UP', 'IN_TRANSIT'] } },
+    select: { id: true, customerId: true, dropoffLat: true, dropoffLng: true },
+    take: 5,
+  });
+  for (const d of carrying) {
+    const km = kmBetween({ lat, lng }, d.dropoffLat, d.dropoffLng);
+    if (km > ARRIVING_WITHIN_KM) continue;
+    const said = await prisma.notification.findFirst({
+      where: { userId: d.customerId, title: ARRIVING_TITLE, data: { path: ['deliveryId'], equals: d.id } },
+      select: { id: true },
+    });
+    if (said) continue;
+    // A town-traffic pace of about 20 km/h, never less than a minute.
+    const minutes = Math.max(1, Math.round((km / 20) * 60));
+    await emitNotification(d.customerId, {
+      type: 'ORDER',
+      title: ARRIVING_TITLE,
+      body: `Your rider is about ${minutes} minute${minutes === 1 ? '' : 's'} away. Please stay reachable.`,
+      data: { deliveryId: d.id, arriving: true },
+    });
+  }
+}
+
 async function hasActiveDelivery(riderId: string): Promise<boolean> {
   return (await prisma.delivery.count({ where: { riderId, status: { in: [...ON_DELIVERY] } } })) > 0;
 }
@@ -700,6 +734,8 @@ router.post(
       select: { id: true },
     });
     answer(true);
+    // After the answer, and never allowed to fail the report.
+    if (onDelivery) tellCustomerRiderIsNear(profile.id, lat, lng).catch(() => {});
   })
 );
 

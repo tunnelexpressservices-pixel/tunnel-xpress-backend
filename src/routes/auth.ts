@@ -10,6 +10,7 @@ import { createOTP, verifyOTP } from '../lib/otp';
 import { sendOtpEmail } from '../lib/email';
 import { sendOtpSms, smsProviderConfigured } from '../lib/sms';
 import { generateReferralCode } from '../lib/generators';
+import { REFERRAL_BONUS } from '../lib/referralReward';
 
 const SEND_FAIL = "We couldn't send your verification code. Please try again in a moment.";
 import {
@@ -215,7 +216,7 @@ router.post(
             },
           });
           if (referrerId) {
-            await tx.referral.create({ data: { referrerId, referredId: created.id, bonusAmount: 200 } });
+            await tx.referral.create({ data: { referrerId, referredId: created.id, bonusAmount: REFERRAL_BONUS } });
           }
           return created;
         });
@@ -282,7 +283,7 @@ router.post(
 
     if (referrerId) {
       await prisma.referral.create({
-        data: { referrerId, referredId: user.id, bonusAmount: 200 },
+        data: { referrerId, referredId: user.id, bonusAmount: REFERRAL_BONUS },
       });
     }
 

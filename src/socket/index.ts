@@ -6,6 +6,7 @@ import prisma from '../lib/prisma';
 import { AuthPayload } from '../middleware/auth';
 import { DISTANCE_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
 import { PAY_AS_YOU_GO, isPayRider } from '../lib/payMarks';
+import { riderShareOf } from '../lib/commission';
 
 let io: SocketIOServer;
 
@@ -271,13 +272,18 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
     .slice(0, 10);
 
   const fee = Number(delivery.totalFee).toLocaleString();
+  // The designed wording: where the pickup is and what the rider would earn. The title stays as it
+  // is because riders' apps already in use pick this notice out by it (the newer app shows it as
+  // "New delivery request").
+  const earning = riderShareOf(delivery.totalFee).toLocaleString();
   for (const { r } of ranked) {
     await emitNotification(r.userId, {
       type: 'ORDER',
       title: 'New delivery available',
-      body: `${delivery.packageName || 'A package'} · ₦${fee}${direct ? ' (the customer pays you)' : ''} · ${delivery.pickupAddress} → ${delivery.dropoffAddress}`,
+      body: `Pickup at ${delivery.pickupAddress}. Estimated earning: ₦${earning}.${direct ? ` The customer pays you ₦${fee}.` : ''}`,
       data: {
         deliveryId: delivery.id,
+        request: true,
         action: { label: 'View order', variant: 'purple', route: '/rider/orders' },
       },
     });
