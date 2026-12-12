@@ -708,12 +708,27 @@ router.get(
       });
       const totalPaid = payouts.reduce((s, p) => s + p.amount, 0);
       // Group payouts by month label.
-      const groups: Record<string, { month: string; total: number; payouts: any[] }> = {};
+      const groups: Record<string, { month: string; total: number; distanceKm: number; payouts: any[] }> = {};
+      const monthOf: Record<string, string> = {};
       for (const p of payouts) {
         const key = p.periodMonth || p.createdAt.toISOString().slice(0, 7);
-        if (!groups[key]) groups[key] = { month: key, total: 0, payouts: [] };
+        monthOf[p.id] = key;
+        if (!groups[key]) groups[key] = { month: key, total: 0, distanceKm: 0, payouts: [] };
         groups[key].total += p.amount;
         groups[key].payouts.push({ id: p.id, date: p.createdAt, reference: p.reference, amount: p.amount, status: p.status });
+      }
+      // The distance ridden for the money in each payout, for the "Total Distance" column.
+      if (payouts.length) {
+        const km = await prisma.riderEarning.groupBy({
+          by: ['payoutId'],
+          where: { riderProfileId: profile.id, payoutId: { in: payouts.map((p) => p.id) } },
+          _sum: { distanceKm: true },
+        });
+        for (const row of km) {
+          const key = row.payoutId ? monthOf[row.payoutId] : undefined;
+          if (key) groups[key].distanceKm += row._sum.distanceKm ?? 0;
+        }
+        for (const g of Object.values(groups)) g.distanceKm = Math.round(g.distanceKm * 10) / 10;
       }
       return res.json({ success: true, data: { totalPaid, history: Object.values(groups), hasPayoutDetails } });
     }

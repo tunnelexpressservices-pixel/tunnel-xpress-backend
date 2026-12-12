@@ -35,9 +35,11 @@ router.get(
     res.json({
       success: true,
       data: {
-        phone: process.env.SUPPORT_PHONE || '+2348000000000',
+        // No made-up number: until SUPPORT_PHONE is set the app offers chat in place of a call.
+        phone: process.env.SUPPORT_PHONE || null,
         email: process.env.SUPPORT_EMAIL || 'support@tunnel-xpress.com',
-        hours: '24/7',
+        // When the line is answered, in words ("24/7", "8am to 8pm"). Said only if it is set.
+        hours: process.env.SUPPORT_HOURS || null,
       },
     });
   })
