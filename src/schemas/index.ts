@@ -238,6 +238,11 @@ export const submitVerificationSchema = z.object({
     .optional(),
 });
 
+/** A customer's NIN as typed (spaces and dashes are dropped on the server before it is checked). */
+export const identitySubmitSchema = z.object({
+  nin: z.string().trim().min(1).max(40),
+});
+
 export const reviewVerificationSchema = z.object({
   decision: z.enum(['approve', 'reject']),
   reason: z.string().optional(),

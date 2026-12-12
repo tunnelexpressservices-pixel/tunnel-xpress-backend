@@ -10,6 +10,7 @@ import { config } from '../config';
 import { earlierShareOf, riderShareFor } from '../lib/commission';
 import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
 import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
+import { DEFAULT_REJECTION, openNin } from '../lib/identity';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -303,6 +304,7 @@ router.get(
             select: { totalFee: true, createdAt: true },
             orderBy: { createdAt: 'desc' },
           },
+          identityCheck: { select: { status: true } },
         },
       }),
     ]);
@@ -324,9 +326,76 @@ router.get(
           totalOrders: c.deliveries.length,
           totalSpend: c.deliveries.reduce((s, d) => s + (d.totalFee || 0), 0),
           lastOrderAt: c.deliveries[0]?.createdAt ?? null,
+          identity: c.identityCheck?.status ?? 'NONE',
         })),
       },
     });
+  })
+);
+
+// ─── CUSTOMER IDENTITY CHECKS (NIN) ──────────────────────
+// Customers send their NIN from the app (routes/identity.ts); staff decide here. The list never
+// carries the number: it is opened one at a time, for the person reviewing it.
+router.get(
+  '/customer-verifications',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const who = { select: { id: true, firstName: true, lastName: true, email: true, phone: true, createdAt: true } };
+    const [waiting, decided] = await Promise.all([
+      prisma.customerVerification.findMany({ where: { status: 'PENDING' }, orderBy: { submittedAt: 'asc' }, include: { user: who } }),
+      prisma.customerVerification.findMany({ where: { status: { in: ['APPROVED', 'REJECTED'] } }, orderBy: { reviewedAt: 'desc' }, take: 50, include: { user: who } }),
+    ]);
+    const row = (v: (typeof waiting)[number]) => ({
+      userId: v.userId,
+      name: fullName(v.user),
+      email: v.user.email,
+      phone: v.user.phone,
+      joinedAt: v.user.createdAt,
+      status: v.status,
+      idType: v.idType,
+      ninLast4: v.ninLast4,
+      attempts: v.attempts,
+      rejectionReason: v.rejectionReason,
+      submittedAt: v.submittedAt,
+      reviewedAt: v.reviewedAt,
+    });
+    res.json({ success: true, data: { waiting: waiting.map(row), decided: decided.map(row) } });
+  })
+);
+
+router.get(
+  '/customer-verifications/:userId/number',
+  asyncHandler(async (req: Request, res: Response) => {
+    const check = await prisma.customerVerification.findUnique({ where: { userId: String(req.params.userId) }, select: { ninCipher: true } });
+    if (!check) throw new AppError('This customer has not sent a NIN.', 404);
+    const nin = openNin(check.ninCipher);
+    if (!nin) throw new AppError('This number can no longer be opened. Ask the customer to send it again.', 410);
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, data: { nin } });
+  })
+);
+
+router.patch(
+  '/customer-verifications/:userId/:decision',
+  asyncHandler(async (req: Request, res: Response) => {
+    const decision = String(req.params.decision);
+    if (decision !== 'approve' && decision !== 'reject') throw new AppError('Route not found', 404);
+    const userId = String(req.params.userId);
+    const check = await prisma.customerVerification.findUnique({ where: { userId } });
+    if (!check) throw new AppError('This customer has not sent a NIN.', 404);
+
+    const approved = decision === 'approve';
+    const reason = String(req.body?.reason ?? '').trim().slice(0, 300);
+    const updated = await prisma.customerVerification.update({
+      where: { userId },
+      data: { status: approved ? 'APPROVED' : 'REJECTED', rejectionReason: approved ? null : reason || DEFAULT_REJECTION, reviewedAt: new Date() },
+    });
+    emitNotification(userId, {
+      type: 'SYSTEM',
+      title: approved ? 'Identity verified' : 'Identity check not passed',
+      body: approved ? 'Your account has been verified.' : updated.rejectionReason || DEFAULT_REJECTION,
+      data: { kind: 'CUSTOMER_VERIFICATION', status: updated.status },
+    });
+    res.json({ success: true, data: { userId, status: updated.status } });
   })
 );
 

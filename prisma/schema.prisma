@@ -122,8 +122,35 @@ model User {
   wallet         Wallet?
   fundedWallet   FundedWallet?
   walletEntries  WalletEntry[]
+  identityCheck  CustomerVerification?
 
   @@map("users")
+}
+
+// A customer's identity check (Figma "Customer App (Verify account)"): they give their NIN and
+// staff approve or reject it in the admin. The number is never stored readable: `ninCipher` is
+// encrypted (lib/identity.ts), `ninHash` is only for refusing a number another account already
+// uses, `ninLast4` is what the app and the admin list show.
+model CustomerVerification {
+  id        String             @id @default(uuid())
+  userId    String             @unique
+  status    VerificationStatus @default(PENDING)
+  idType    String             @default("NIN")
+  ninCipher String
+  ninHash   String
+  ninLast4  String
+
+  rejectionReason String?
+  // How many times this customer has sent a number (a limit on guessing).
+  attempts        Int       @default(1)
+  submittedAt     DateTime  @default(now())
+  reviewedAt      DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([ninHash])
+  @@map("customer_verifications")
 }
 
 model UserSettings {
