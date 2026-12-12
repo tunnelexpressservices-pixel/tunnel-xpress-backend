@@ -132,13 +132,16 @@ router.patch(
       if (existing) throw new AppError('Phone number already in use', 409);
     }
 
+    const before = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { phone: true, email: true } });
     const user = await prisma.user.update({
       where: { id: req.user!.userId },
       data: {
         ...(firstName && { firstName }),
         ...(lastName && { lastName }),
-        ...(phone && { phone, isPhoneVerified: false }),
-        ...(email && { email, isEmailVerified: false }),
+        // "Not verified" only when the value really changes: the app sends the phone number with
+        // every save, and a save of the same number must not undo its verification.
+        ...(phone && phone !== before?.phone && { phone, isPhoneVerified: false }),
+        ...(email && email.toLowerCase() !== (before?.email ?? '').toLowerCase() && { email, isEmailVerified: false }),
       },
       select: {
         id: true,

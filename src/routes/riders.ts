@@ -331,7 +331,11 @@ function tellRider(userId: string, step: string, delivery: { id: string; orderTa
 const MAX_CODE_TRIES = 3;
 const MAX_CODE_RESENDS = 5;
 const CODE_RESEND_GAP_MS = 30 * 1000;
-const NO_TRIES_LEFT = 'No tries left for this code. Send the customer a new code and ask them for it.';
+// The tries come back after this wait, so a rider on an older app (whose "resend" button sends
+// nothing) is never stuck on an order for good. Three guesses every ten minutes is still far too
+// slow to guess a code.
+const CODE_LOCK_MS = 10 * 60 * 1000;
+const NO_TRIES_LEFT = 'No tries left for this code. Send the customer a new code and ask them for it, or try again in 10 minutes.';
 
 // The rider asks for a new drop-off code to be sent to the customer (Figma "Resend Unique Code to
 // Customer"). The old code stops working, the customer is told the new one, and the rider's three
@@ -354,7 +358,7 @@ router.post(
     const dropoffCode = generateCode();
     await prisma.delivery.update({
       where: { id: delivery.id },
-      data: { dropoffCode, codeAttempts: 0, codeResends: { increment: 1 }, codeSentAt: new Date() },
+      data: { dropoffCode, codeAttempts: 0, codeLockedAt: null, codeResends: { increment: 1 }, codeSentAt: new Date() },
     });
     emitNotification(delivery.customerId, {
       type: 'ORDER',
@@ -421,10 +425,20 @@ router.post(
       where: { id: delivery.id, codeAttempts: { lt: MAX_CODE_TRIES } },
       data: { codeAttempts: { increment: 1 } },
     });
-    if (!counted.count) throw new AppError(NO_TRIES_LEFT, 429);
+    if (!counted.count) {
+      // All three used. Once the wait is over this guess becomes the first of three new tries
+      // (again in one statement: only one of several guesses sent together reopens them).
+      const reopened = await prisma.delivery.updateMany({
+        where: { id: delivery.id, codeAttempts: { gte: MAX_CODE_TRIES }, codeLockedAt: { lt: new Date(Date.now() - CODE_LOCK_MS) } },
+        data: { codeAttempts: 1, codeLockedAt: null },
+      });
+      if (!reopened.count) throw new AppError(NO_TRIES_LEFT, 429);
+    }
     if (!delivery.dropoffCode || code !== delivery.dropoffCode) {
       const now = await prisma.delivery.findUnique({ where: { id: delivery.id }, select: { codeAttempts: true } });
       const left = Math.max(0, MAX_CODE_TRIES - (now?.codeAttempts ?? MAX_CODE_TRIES));
+      // The last try starts the wait.
+      if (left === 0) await prisma.delivery.updateMany({ where: { id: delivery.id, codeLockedAt: null }, data: { codeLockedAt: new Date() } });
       throw new AppError(left > 0 ? `That code is incorrect. Ask the customer to confirm it. ${left} ${left === 1 ? 'try' : 'tries'} left.` : NO_TRIES_LEFT, left > 0 ? 400 : 429);
     }
 

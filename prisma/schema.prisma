@@ -426,6 +426,8 @@ model Delivery {
   // being guessed. `codeResends` and `codeSentAt` limit how often a new one can be asked for.
   codeAttempts     Int       @default(0)
   codeResends      Int       @default(0)
+  // When the last of the three tries was used up; the tries come back some minutes later.
+  codeLockedAt       DateTime?
   codeSentAt       DateTime?
 
   // Riders who declined this request (excluded from their available list)
