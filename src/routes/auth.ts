@@ -21,6 +21,7 @@ import {
   verifyOTPSchema,
   forgotPasswordSchema,
   resetPasswordSchema,
+  resetCodeSchema,
   refreshTokenSchema,
 } from '../schemas';
 
@@ -457,6 +458,21 @@ router.post(
       success: true,
       message: 'If the email is registered, a reset OTP has been sent.',
     });
+  })
+);
+
+// ─── RESET PASSWORD: is this the code? ──────────────────
+// The app asks for the code first and the new password next. This only says whether the code is
+// right, so a wrong one is caught before the customer types a password; the reset below uses it up.
+
+router.post(
+  '/reset-password/check',
+  validate(resetCodeSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const raw = req.body.identifier as string;
+    const identifier = raw.includes('@') ? raw.trim().toLowerCase() : raw.trim();
+    if (!(await verifyOTP(identifier, req.body.code, { keep: true }))) throw new AppError('Invalid or expired OTP', 400);
+    res.json({ success: true });
   })
 );
 

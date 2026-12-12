@@ -16,6 +16,9 @@ import { MAP_FRESH_FOR, isOnDelivery, positionOf } from '../lib/riderPosition';
 import { AFTER_DELIVERY, FUNDED, PAY_RIDER_CLOSED_MESSAGE, isFunded } from '../lib/customerWallet';
 import { IS_PAY_RIDER, MAX_OPEN_PAY_RIDER, PAY_RIDER, isPayRider } from '../lib/riderWallet';
 import { z } from 'zod';
+import { DeliveryStatus } from '@prisma/client';
+
+const DELIVERY_STATES: string[] = Object.values(DeliveryStatus);
 
 const router = Router();
 
@@ -237,7 +240,13 @@ router.get(
     const { status, page, limit } = req.query as any;
 
     const where: any = { customerId: req.user!.userId };
-    if (status) where.status = status;
+    // One state, or several joined by commas (the app's "Pending" and "In Transit" tabs each cover a few).
+    if (status) {
+      const wanted = String(status).split(',').map((s) => s.trim()).filter(Boolean);
+      const unknown = wanted.filter((s) => !DELIVERY_STATES.includes(s));
+      if (unknown.length) throw new AppError(`Unknown order status: ${unknown.join(', ')}`, 400);
+      where.status = wanted.length === 1 ? wanted[0] : { in: wanted };
+    }
 
     const [rows, total] = await Promise.all([
       prisma.delivery.findMany({

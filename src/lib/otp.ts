@@ -28,8 +28,12 @@ export async function createOTP(identifier: string): Promise<string> {
 /** A code stops working after this many wrong guesses (stops brute force). */
 const MAX_OTP_ATTEMPTS = 5;
 
-/** Verify an OTP code */
-export async function verifyOTP(identifier: string, code: string): Promise<boolean> {
+/**
+ * Verify an OTP code. A right code is used up, unless `keep` is set: that is for a step that only
+ * checks the code (the password reset asks for it before the new password), leaving it for the
+ * step that acts on it. Wrong guesses count either way.
+ */
+export async function verifyOTP(identifier: string, code: string, { keep = false }: { keep?: boolean } = {}): Promise<boolean> {
   // Only the newest live code for this phone/email counts.
   const live = await prisma.oTP.findFirst({
     where: { identifier, isUsed: false, expiresAt: { gt: new Date() } },
@@ -46,6 +50,7 @@ export async function verifyOTP(identifier: string, code: string): Promise<boole
     return false;
   }
   const otp = live;
+  if (keep) return true;
 
   await prisma.oTP.update({
     where: { id: otp.id },

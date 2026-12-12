@@ -56,6 +56,9 @@ const ORDER_SELECT = {
   dropoffLng: true,
   dropoffContactName: true,
   dropoffContactPhone: true,
+  // The landmark the customer gave for each end.
+  pickupNote: true,
+  dropoffNote: true,
   totalFee: true,
   distanceKm: true,
   estimatedMinutes: true,
