@@ -309,6 +309,7 @@ export async function refundToWallet(payment: { id: string; deliveryId: string; 
 function describe(e: { kind: string; status: string; amount: number; orderTag: string | null }) {
   const order = e.orderTag ? ` ${e.orderTag}` : '';
   if (e.kind === 'FEE') return { title: 'Fee Deducted', description: `A commission of ${naira(e.amount)} for trip${order} has been deducted from your wallet` };
+  if (e.kind === 'CHARGE') return { title: 'Delivery fee charged', description: `${naira(e.amount)} for delivery${order} was taken from your wallet because the recipient did not pay the rider` };
   if (e.kind === 'REFUND') return { title: 'Refund', description: `${naira(e.amount)} for delivery${order} has been returned to your wallet` };
   if (e.status === 'FAILED') return { title: 'Deposit failed', description: `Your deposit of ${naira(e.amount)} did not go through. Nothing was added to your wallet` };
   return { title: 'Deposit', description: `Your deposit of ${naira(e.amount)} has been credited in your wallet` };
@@ -325,6 +326,9 @@ export async function walletHistory(userId: string, page = 1, limit = 30, role: 
     OR: [
       { kind: 'DEPOSIT', status: { in: ['SUCCESS', 'FAILED'] } },
       { kind: 'REFUND', status: 'SUCCESS' },
+      // A sender charged because the recipient did not pay (lib/whoPays.ts): not an ordinary payment
+      // for a delivery, and the customer must be able to see where the money went.
+      { kind: 'CHARGE', status: 'SUCCESS' },
       ...(role === 'RIDER' ? [{ kind: 'FEE', status: 'SUCCESS' }] : []),
     ],
   };

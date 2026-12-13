@@ -131,6 +131,16 @@ export const createDeliverySchema = z.object({
   // "Pay after delivery": the customer pays the rider directly, by cash or transfer. Refused while
   // that is switched off (PAY_RIDER). Left out, the order is paid for in the app as before.
   payTiming: z.enum(['AFTER_DELIVERY']).optional(),
+  // On such an order, who hands the money to the rider. Naming the recipient needs `payerAgreed`:
+  // the sender accepts that the fee is charged to their own account if the recipient does not pay.
+  payer: z.enum(['SENDER', 'RECIPIENT']).optional(),
+  payerAgreed: z.boolean().optional(),
+});
+
+// "Report Pricing Issue" on an order: the rider wants more than the confirmed fee.
+export const pricingIssueSchema = z.object({
+  reason: z.enum(['ASKED_MORE', 'REFUSED_FARE']),
+  comment: z.string().trim().max(600).optional(),
 });
 
 export const rateDeliverySchema = z.object({

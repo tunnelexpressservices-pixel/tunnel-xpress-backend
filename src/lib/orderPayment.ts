@@ -32,7 +32,7 @@ import { generateCode } from './generators';
 import { sendEmail } from './email';
 import { FAKE_PAYMENTS, verifyPaystackTransaction } from './paystackCharges';
 import { emitDeliveryStatus, emitNotification, emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
-import { IS_PAY_RIDER, PAY_RIDER, isPayRider } from './payMarks';
+import { IS_PAY_RIDER, PAY_RIDER, RECIPIENT, SENDER, isPayRider, payerOf, senderCharged } from './payMarks';
 import { assertCanTake, chargeMissedCommissions, commissionOf } from './riderWallet';
 import { awardTopRider } from './promotions';
 import { releaseAbandonedHolds } from './couponPart';
@@ -97,6 +97,9 @@ export const NOT_PAID_YET: Prisma.DeliveryWhereInput[] = [UNPAID, { paidAt: null
  *  - `awaitingPayment`: a rider has accepted and is waiting; the customer must pay by `payBy`
  *    (`paySecondsLeft` from now).
  *  - `payRider`: the customer pays the rider, not the app. `paid` turns true when it is delivered.
+ *  - `payer`: on such an order, who hands the money to the rider: SENDER or RECIPIENT (null when the
+ *    order was made before that was asked).
+ *  - `senderCharged`: the recipient did not pay, so the sender's wallet paid (lib/whoPays.ts).
  */
 export function payFacts(order: PayFacts) {
   const awaiting = isAwaitingPayment(order);
@@ -105,6 +108,8 @@ export function payFacts(order: PayFacts) {
   return {
     payTiming: payRider ? PAY_RIDER : isRiderFirst(order) ? AFTER_RIDER : BEFORE_RIDER,
     payRider,
+    payer: payerOf(order),
+    senderCharged: senderCharged(order),
     paid: !!order.paidAt || order.payment?.status === 'SUCCESS',
     awaitingPayment: awaiting,
     payBy: payBy ? new Date(payBy).toISOString() : null,
@@ -197,16 +202,33 @@ export async function assignRider(
     });
   } else if (direct) {
     const fee = commissionOf(delivery.totalFee);
+    // Who hands over the money (lib/whoPays.ts). An order from an older app says nothing about it.
+    const payer = payerOf(delivery);
+    const amount = naira(delivery.totalFee);
     emitNotification(delivery.customerId, {
       type: 'RIDER',
       title: 'Rider Assigned',
-      body: `${rider.name} has accepted your order ${delivery.orderTag} and is on the way to pick it up. Pay the rider ${naira(delivery.totalFee)}, by cash or transfer, when your package is delivered.`,
+      body:
+        `${rider.name} has accepted your order ${delivery.orderTag} and is on the way to pick it up. ` +
+        (payer === RECIPIENT
+          ? `The recipient pays the rider ${amount}, by cash or transfer, when the package is delivered. If they do not pay, it will be taken from your wallet.`
+          : payer === SENDER
+            ? `You pay the rider ${amount}, by cash or transfer.`
+            : `Pay the rider ${amount}, by cash or transfer, when your package is delivered.`),
       data: { deliveryId: delivery.id },
     });
+    const from = payer === RECIPIENT ? 'the recipient' : payer === SENDER ? 'the sender' : 'the customer';
     emitNotification(rider.userId, {
       type: 'ORDER',
-      title: by === 'rider' ? 'Collect payment from the customer' : 'New delivery assigned: collect payment from the customer',
-      body: `Order ${delivery.orderTag}: the customer pays you ${naira(delivery.totalFee)} on delivery, by cash or transfer. Our commission of ${naira(fee)} will be taken from your wallet when it is delivered.`,
+      title: by === 'rider' ? `Collect payment from ${from}` : `New delivery assigned: collect payment from ${from}`,
+      body:
+        `Order ${delivery.orderTag}: ` +
+        (payer === RECIPIENT
+          ? `the recipient pays you ${amount} at drop-off, by cash or transfer. If they do not pay, report it in the app before you hand over the package: the sender will be charged and we will pay you. `
+          : payer === SENDER
+            ? `the sender pays you ${amount}, by cash or transfer. `
+            : `the customer pays you ${amount} on delivery, by cash or transfer. `) +
+        `Our commission of ${naira(fee)} will be taken from your wallet when it is delivered.`,
       data: { deliveryId: delivery.id },
     });
   } else {

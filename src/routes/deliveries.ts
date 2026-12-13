@@ -4,10 +4,10 @@ import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { validate, validateQuery } from '../middleware/validate';
-import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema } from '../schemas';
+import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema, pricingIssueSchema } from '../schemas';
 import { generateOrderTag, generateCode } from '../lib/generators';
 import { calculateDeliveryFee, estimateDeliveryTime, haversineDistance } from '../lib/pricing';
-import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders, isUserInRoom, notifyRidersOfNewDelivery } from '../socket';
+import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders, isUserInRoom, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 import { AFTER_RIDER, BEFORE_RIDER, MAX_OPEN_UNPAID, UNPAID, isAwaitingPayment, isUnpaid, payFacts } from '../lib/orderPayment';
 import { config } from '../config';
 import { submitRating } from '../lib/ratings';
@@ -17,6 +17,8 @@ import { AFTER_DELIVERY, FUNDED, PAY_RIDER_CLOSED_MESSAGE, isFunded } from '../l
 import { IS_PAY_RIDER, MAX_OPEN_PAY_RIDER, PAY_RIDER, isPayRider } from '../lib/riderWallet';
 import { anyPricePromotion, lockCustomer, priceCutFor, type PriceCut } from '../lib/promotions';
 import { requireNin } from '../lib/ninGate';
+import { RECIPIENT } from '../lib/payMarks';
+import { assertNoDebt } from '../lib/whoPays';
 import { z } from 'zod';
 import { DeliveryStatus, Prisma } from '@prisma/client';
 
@@ -99,6 +101,9 @@ router.post(
     // A verified NIN before ordering, where that rule is switched on (lib/ninGate.ts). It is off
     // unless the team turns it on in the admin console.
     await requireNin(req, customerId, 'customer');
+    // A sender who was charged for a delivery the recipient did not pay for, and whose wallet could
+    // not cover it, clears that before booking again (lib/whoPays.ts).
+    await assertNoDebt(customerId);
 
     // Calculate distance & fee
     const distanceKm = tripDistanceKm(data.pickupLat, data.pickupLng, data.dropoffLat, data.dropoffLng);
@@ -119,7 +124,14 @@ router.post(
       if (open >= MAX_OPEN_PAY_RIDER) {
         throw new AppError(`You already have ${open} orders waiting for a rider or for pickup. Please wait for one to be picked up, or cancel one, before making another.`, 429);
       }
+      if (data.payer === RECIPIENT && data.payerAgreed !== true) {
+        throw new AppError('Please agree that the delivery fee will be charged to your account if the recipient does not pay.', 400);
+      }
     }
+    // Who hands the money to the rider (lib/whoPays.ts). Older apps do not say.
+    const payerMark: Prisma.InputJsonObject = payRider && data.payer
+      ? { payer: data.payer, ...(data.payer === RECIPIENT ? { payerAgreedAt: new Date().toISOString() } : {}) }
+      : {};
     // WALLET_BALANCE is wallet money; it is stored as method WALLET with a mark (WALLET alone is the coupon balance).
     const walletMoney = data.paymentMethod === 'WALLET_BALANCE';
     // Rider first, then pay: only when the app asks for it (1.1.16 and later) and it is switched on.
@@ -224,7 +236,7 @@ router.post(
         // the app (so its `method` means nothing): it turns SUCCESS when the order is delivered and
         // our commission has been taken from the rider's wallet.
         ...(payRider
-          ? { payment: { create: { userId: customerId, amount: fee.totalFee - discountAmount, status: 'PENDING', metadata: { timing: PAY_RIDER } } } }
+          ? { payment: { create: { userId: customerId, amount: fee.totalFee - discountAmount, status: 'PENDING', metadata: { timing: PAY_RIDER, ...payerMark } } } }
           : {}),
       },
       include: { payment: { select: { status: true, metadata: true } } },
@@ -440,6 +452,63 @@ router.post(
 );
 
 // ─── RATE DELIVERY ──────────────────────────────────────
+
+// ─── REPORT A PRICING ISSUE ─────────────────────────────
+// "Report Pricing Issue" on the customer's order page: the rider wants more than the confirmed fee,
+// or will not carry on at that fee. It goes to staff as a support conversation about this order, so
+// they can answer the customer in the same place; a second report on the same order joins the first.
+const PRICING_REASONS: Record<string, { title: string; words: string }> = {
+  ASKED_MORE: { title: 'Rider requested additional payment', words: 'The rider is asking me to pay more than the agreed delivery fee.' },
+  REFUSED_FARE: { title: 'Rider refused the confirmed fare', words: 'The rider will not complete the delivery at the agreed price.' },
+};
+
+router.post(
+  '/:id/pricing-issue',
+  validate(pricingIssueSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
+    const delivery = await prisma.delivery.findFirst({
+      where: { id: String(req.params.id), customerId: userId },
+      select: {
+        id: true, orderTag: true, totalFee: true, status: true, riderId: true,
+        rider: { select: { user: { select: { firstName: true, lastName: true } } } },
+      },
+    });
+    if (!delivery) throw new AppError('Delivery not found', 404);
+    if (!delivery.riderId) throw new AppError('No rider has taken this order yet, so there is nothing to report.', 400);
+
+    const reason = PRICING_REASONS[req.body.reason];
+    const comment: string = (req.body.comment ?? '').trim();
+    const riderName = [delivery.rider?.user?.firstName, delivery.rider?.user?.lastName].filter(Boolean).join(' ') || 'the rider';
+    const fee = `₦${Math.round(delivery.totalFee).toLocaleString('en-NG')}`;
+    const content =
+      `${reason.title}. ${reason.words}\n` +
+      `Order ${delivery.orderTag}, confirmed delivery fee ${fee}, rider: ${riderName}.` +
+      (comment ? `\nMy comment: ${comment}` : '');
+    const subject = `Pricing issue: ${delivery.orderTag}`;
+
+    const open = await prisma.supportChat.findFirst({ where: { userId, subject, status: { not: 'CLOSED' } }, select: { id: true } });
+    const chat = open
+      ? await prisma.supportChat.update({
+          where: { id: open.id },
+          data: { updatedAt: new Date(), messages: { create: { senderId: userId, content, isAgent: false } } },
+          select: { id: true },
+        })
+      : await prisma.supportChat.create({
+          data: { userId, subject, messages: { create: { senderId: userId, content, isAgent: false } } },
+          select: { id: true },
+        });
+
+    notifyAdmins({
+      type: 'SYSTEM',
+      title: 'Pricing issue reported',
+      body: `${delivery.orderTag}: ${reason.title.toLowerCase()}. Confirmed fee ${fee}, rider: ${riderName}.${comment ? ` "${comment.slice(0, 140)}"` : ''}`,
+      data: { chatId: chat.id, deliveryId: delivery.id },
+    }).catch(() => {});
+
+    res.status(201).json({ success: true, data: { chatId: chat.id, message: 'Your report has been sent. Our support team will look into it and reply in Support.' } });
+  })
+);
 
 router.post(
   '/:id/rate',

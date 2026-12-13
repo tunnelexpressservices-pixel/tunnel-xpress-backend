@@ -23,6 +23,7 @@ import { serverBase } from './public';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace, kmBetween } from '../lib/riderPosition';
 import { isUnpaid, assignRider, isAwaitingPayment, payFacts } from '../lib/orderPayment';
 import { chargeCommission, commissionOf, earningMark, isPayRider, riderStanding, takesPayRider } from '../lib/riderWallet';
+import { chargeSenderInstead } from '../lib/whoPays';
 
 const router = Router();
 
@@ -228,6 +229,27 @@ router.post(
       });
     }
     res.json({ success: true, data: { declined: true } });
+  })
+);
+
+// ─── THE RECIPIENT DID NOT PAY ──────────────────────────
+// On an order the recipient was to pay the rider for: the rider reports, before handing the package
+// over, that they were not paid. The sender agreed to this when booking, so their account pays and
+// the rider is paid by the company instead (lib/whoPays.ts).
+router.post(
+  '/orders/:id/recipient-not-paid',
+  asyncHandler(async (req: Request, res: Response) => {
+    const profile = await getRiderProfile(req.user!.userId);
+    if (!profile) throw new AppError('Not a rider account', 403);
+    const done = await chargeSenderInstead(String(req.params.id), { profileId: profile.id, userId: req.user!.userId });
+    res.json({
+      success: true,
+      data: {
+        charged: true,
+        amount: done.amount,
+        message: 'The sender has been charged for this delivery. Do not collect money from the recipient: hand over the package and complete the delivery. Tunnel Express will pay you for this trip.',
+      },
+    });
   })
 );
 

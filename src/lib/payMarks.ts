@@ -27,3 +27,27 @@ export const isPayRider = (order: { payment?: Marked } | null | undefined): bool
 export const IS_PAY_RIDER: Prisma.DeliveryWhereInput = {
   payment: { is: { metadata: { path: ['timing'], equals: PAY_RIDER } } },
 };
+
+// ─── Who hands the money to the rider ───────────────────
+// On a pay-the-rider order the customer says, when confirming it, who pays the rider: themselves
+// (the sender) or the person receiving the package. Kept on the payment as `metadata.payer`.
+// Orders made by app versions before this choice have none. What follows from it is in lib/whoPays.ts.
+
+export const SENDER = 'SENDER';
+export const RECIPIENT = 'RECIPIENT';
+export type Payer = typeof SENDER | typeof RECIPIENT;
+
+/**
+ * The mark of an order that began as pay-the-rider and was then paid from the sender's wallet,
+ * because the rider reported that the recipient did not pay. From then on it is an order paid in
+ * the app like any other (`isPayRider` is false): the company holds the money and owes the rider.
+ */
+export const SENDER_ACCOUNT = 'SENDER_ACCOUNT';
+
+export function payerOf(order: { payment?: Marked } | null | undefined): Payer | null {
+  const p = metaOf(order?.payment).payer;
+  return p === SENDER || p === RECIPIENT ? p : null;
+}
+
+/** The sender's wallet paid for this order in the recipient's place. */
+export const senderCharged = (order: { payment?: Marked } | null | undefined): boolean => metaOf(order?.payment).timing === SENDER_ACCOUNT;

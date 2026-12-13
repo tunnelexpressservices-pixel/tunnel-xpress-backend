@@ -5,7 +5,7 @@ import { config } from '../config';
 import prisma from '../lib/prisma';
 import { AuthPayload } from '../middleware/auth';
 import { DISTANCE_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
-import { PAY_AS_YOU_GO, isPayRider } from '../lib/payMarks';
+import { PAY_AS_YOU_GO, RECIPIENT, SENDER, isPayRider, payerOf } from '../lib/payMarks';
 import { payBase, riderShareOf } from '../lib/commission';
 
 let io: SocketIOServer;
@@ -276,11 +276,12 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
   // is because riders' apps already in use pick this notice out by it (the newer app shows it as
   // "New delivery request").
   const earning = riderShareOf(payBase(delivery)).toLocaleString();
+  const payer = payerOf(delivery);
   for (const { r } of ranked) {
     await emitNotification(r.userId, {
       type: 'ORDER',
       title: 'New delivery available',
-      body: `Pickup at ${delivery.pickupAddress}. Estimated earning: ₦${earning}.${direct ? ` The customer pays you ₦${fee}.` : ''}${delivery.isFragile ? ' Fragile: handle with care.' : ''}`,
+      body: `Pickup at ${delivery.pickupAddress}. Estimated earning: ₦${earning}.${direct ? ` ${payer === RECIPIENT ? 'The recipient pays you' : payer === SENDER ? 'The sender pays you' : 'The customer pays you'} ₦${fee}${payer === RECIPIENT ? ' at drop-off' : ''}.` : ''}${delivery.isFragile ? ' Fragile: handle with care.' : ''}`,
       data: {
         deliveryId: delivery.id,
         request: true,

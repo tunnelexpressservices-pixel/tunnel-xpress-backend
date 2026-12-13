@@ -13,6 +13,7 @@ import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
 import { DEFAULT_REJECTION, openNin } from '../lib/identity';
 import { getSettings, saveSettings } from '../lib/settings';
 import { awardTopRider, describePromotions, isPromoId } from '../lib/promotions';
+import { reverseSenderCharge, senderChargeCases } from '../lib/whoPays';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -933,6 +934,32 @@ router.post(
   asyncHandler(async (_req: Request, res: Response) => {
     const winner = await awardTopRider(emitNotification);
     res.json({ success: true, data: { rewardedRiderId: winner } });
+  })
+);
+
+// ─── SENDERS CHARGED FOR A RECIPIENT WHO DID NOT PAY ─────
+// Every order where the rider reported that the recipient did not pay and the sender's wallet paid
+// instead (lib/whoPays.ts), with what staff need to check one and to put it right.
+router.get(
+  '/sender-charges',
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ success: true, data: await senderChargeCases() });
+  })
+);
+
+router.post(
+  '/sender-charges/:deliveryId/reverse',
+  asyncHandler(async (req: Request, res: Response) => {
+    const done = await reverseSenderCharge(String(req.params.deliveryId), req.user!.userId);
+    res.json({
+      success: true,
+      data: {
+        ...done,
+        message: done.alreadyPaidOut
+          ? 'The money is back in the sender\'s wallet. The rider had already been paid for this trip by the company: take that back from the rider by hand.'
+          : 'The money is back in the sender\'s wallet, and the trip counts as paid to the rider by hand.',
+      },
+    });
   })
 );
 
