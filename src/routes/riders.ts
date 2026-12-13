@@ -15,7 +15,9 @@ import { queueDocumentCheck } from '../lib/documentCheck';
 import { emitDeliveryStatus, emitNotification } from '../socket';
 import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
 import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
-import { riderShareFor, riderShareOf } from '../lib/commission';
+import { payBase, riderShareFor, riderShareOf } from '../lib/commission';
+import { commissionWaivedAt, rewardRiderForDelivery } from '../lib/promotions';
+import { ninFacts, requireNin } from '../lib/ninGate';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace, kmBetween } from '../lib/riderPosition';
 import { isUnpaid, assignRider, isAwaitingPayment, payFacts } from '../lib/orderPayment';
 import { chargeCommission, commissionOf, earningMark, isPayRider, riderStanding, takesPayRider } from '../lib/riderWallet';
@@ -66,6 +68,11 @@ const ORDER_SELECT = {
   estimatedMinutes: true,
   riderType: true,
   specialInstructions: true,
+  // The customer ticked "Fragile": the app shows the rider a warning bar.
+  isFragile: true,
+  // Read to work out `riderShare` on an order a promotion made cheaper (the rider is paid on the full fee).
+  discountAmount: true,
+  promoId: true,
   createdAt: true,
   assignedAt: true,
   pickedUpAt: true,
@@ -144,6 +151,8 @@ router.get(
     const direct = orders.some((o) => isPayRider(o));
     const standing = direct ? await riderStanding(req.user!.userId, profile.id) : null;
     const takes = !!standing && takesPayRider(standing);
+    // On a no-commission day (lib/promotions.ts) nothing will be taken, so no wallet balance is needed.
+    const waived = direct ? await commissionWaivedAt(new Date()).catch(() => false) : false;
 
     const shown = orders
       .filter((o) => !isPayRider(o) || takes)
@@ -152,7 +161,7 @@ router.get(
         // with the order once it is theirs (and paid for).
         const row = { ...forRider(o), pickupContactPhone: null, dropoffContactPhone: null, pickupAltPhone: null, dropoffAltPhone: null };
         if (row.customer) row.customer = { ...row.customer, phone: null };
-        const short = isPayRider(o) && standing ? Math.max(0, commissionOf(o.totalFee) - Math.max(0, standing.available)) : 0;
+        const short = isPayRider(o) && standing && !waived ? Math.max(0, commissionOf(o.totalFee) - Math.max(0, standing.available)) : 0;
         return { ...row, canAccept: short === 0, blocked: short > 0 ? ('WALLET_LOW' as const) : null, shortBy: short > 0 ? short : null };
       });
 
@@ -186,6 +195,8 @@ router.post(
     if (!profile) throw new AppError('Not a rider account', 403);
 
     if (!profile.isApproved) throw new AppError(NOT_APPROVED, 403);
+    // A verified NIN, where that rule is on (lib/ninGate.ts).
+    await requireNin(req, req.user!.userId, 'rider');
 
     // Shared with the admin's Assign Rider (lib/orderPayment.ts). On an order that is paid for after
     // a rider accepts, the rider now waits for the customer's payment before setting off.
@@ -266,7 +277,7 @@ router.post(
         data: { totalDeliveries: { increment: 1 } },
       });
       // Record what the rider gets for this trip (idempotent on deliveryId).
-      const amount = riderShareOf(delivery.totalFee);
+      const amount = riderShareOf(payBase(delivery));
       const direct = isPayRider(delivery);
       const earning = await prisma.riderEarning.upsert({
         where: { deliveryId: delivery.id },
@@ -275,6 +286,8 @@ router.post(
       });
       earned = earning.amount;
       if (direct) await takeCommission(delivery, req.user!.userId);
+      // Whatever the running rider promotions add for this trip (nothing while they are all off).
+      await rewardRiderForDelivery(delivery, { profileId: profile.id, userId: req.user!.userId }, earning.amount, direct, emitNotification);
       // First completed delivery for a referred customer or rider: both sides of that referral are rewarded.
       await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
       await maybeRewardReferral(req.user!.userId, 'RIDER');
@@ -452,7 +465,7 @@ router.post(
     if (!done.count) return res.json({ success: true, data: { id: delivery.id, status: 'DELIVERED' } });
 
     await prisma.riderProfile.update({ where: { id: profile.id }, data: { totalDeliveries: { increment: 1 } } });
-    const amount = riderShareOf(delivery.totalFee);
+    const amount = riderShareOf(payBase(delivery));
     const direct = isPayRider(delivery);
     const earning = await prisma.riderEarning.upsert({
       where: { deliveryId: delivery.id },
@@ -460,6 +473,7 @@ router.post(
       update: {},
     });
     if (direct) await takeCommission(delivery, req.user!.userId);
+    await rewardRiderForDelivery(delivery, { profileId: profile.id, userId: req.user!.userId }, earning.amount, direct, emitNotification);
     await maybeRewardReferral(delivery.customerId, 'CUSTOMER');
     await maybeRewardReferral(req.user!.userId, 'RIDER');
 
@@ -605,6 +619,8 @@ router.get(
         vehicleType: profile.vehicleType,
         plateNumber: profile.plateNumber,
         vehicleColor: profile.vehicleColor,
+        // Where the rider's NIN stands and whether it is what keeps them offline (lib/ninGate.ts).
+        nin: await ninFacts(req, req.user!.userId, 'rider'),
       },
     });
   })
@@ -640,6 +656,8 @@ router.patch(
     if (!profile) throw new AppError('Not a rider account', 403);
     const online = req.body?.online === true || req.body?.availability === 'ONLINE';
     if (online && !profile.isApproved) throw new AppError(NOT_APPROVED, 403);
+    // A verified NIN, where that rule is on (lib/ninGate.ts). Going offline is never held back.
+    if (online) await requireNin(req, req.user!.userId, 'rider');
     // Going offline means "stop following me": the position is deleted, not left to go stale. The
     // one exception is a rider in the middle of a delivery, whose customer is still watching the map.
     const forget = !online && !(await hasActiveDelivery(profile.id));

@@ -394,6 +394,8 @@ model Delivery {
   packageImageUrl    String?
   riderType       RiderType      @default(BIKE)
   specialInstructions String?
+  // Ticked by the customer on the package step: the rider is warned to handle it with care.
+  isFragile       Boolean        @default(false)
 
   // Pricing
   distanceKm      Float          @default(0)
@@ -403,6 +405,9 @@ model Delivery {
   totalFee        Float          @default(0)
   couponId        String?
   discountAmount  Float          @default(0)
+  // The customer promotion that took `discountAmount` off (lib/promotions.ts: C1, C4, C5). The
+  // company pays for it: the rider's share is worked out on the fee before the discount.
+  promoId         String?
 
   // Timestamps
   createdAt       DateTime       @default(now())
@@ -723,6 +728,36 @@ model OTP {
 
   @@index([identifier, code])
   @@map("otps")
+}
+
+// ─── SETTINGS (changed from the admin console) ──────────
+// One row per group of settings (lib/settings.ts): the support line, the NIN rules, the promotions.
+
+model AppSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@map("app_settings")
+}
+
+// ─── PROMOTION REWARDS ──────────────────────────────────
+// One row each time a promotion gives a rider something (lib/promotions.ts). `onceKey` is what makes
+// it happen once only: the week for a weekly bonus, the order for a per-order one, the referral for
+// a referral bonus. The money itself is a RiderEarning row; this is the record of why.
+
+model PromoGrant {
+  id         String   @id @default(uuid())
+  promoId    String
+  userId     String
+  onceKey    String
+  amount     Float    @default(0)
+  deliveryId String?
+  createdAt  DateTime @default(now())
+
+  @@unique([promoId, onceKey])
+  @@index([userId])
+  @@map("promo_grants")
 }
 
 // ─── PROMO BANNERS ──────────────────────────────────────

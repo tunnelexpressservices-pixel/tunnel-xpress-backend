@@ -6,6 +6,7 @@ import { authenticate } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { createChatSchema, sendMessageSchema } from '../schemas';
 import { emitSupportMessage, isAnyAdminInRoom, notifyAdmins } from '../socket';
+import { getSettings } from '../lib/settings';
 
 const router = Router();
 
@@ -13,7 +14,7 @@ router.use(authenticate);
 
 // ─── FAQS + SUPPORT CONFIG ──────────────────────────────
 const FAQS = [
-  { id: 'contact', question: 'How do I contact customer support?', answer: 'Tap "Live Chat" to message an agent in real time, or "Call Now" to reach our 24/7 hotline. You can also start a chat from the Support screen at any time.' },
+  { id: 'contact', question: 'How do I contact customer support?', answer: 'Tap "Live Chat" to message an agent in real time, or "Call Now" to reach our support line. You can also start a chat from the Support screen at any time.' },
   { id: 'become-rider', question: 'How do I become a rider on Tunnel Express?', answer: 'Sign up, choose "Rider", then complete identity verification: personal details, a valid government ID, a selfie, your rider permit, and your vehicle details. Once approved you can go online and start accepting deliveries.' },
   { id: 'requests', question: 'How do I get delivery requests?', answer: 'Toggle "Go Online" on your home screen. While online and verified, nearby paid orders appear in your requests. Accept one to start the trip; declining a request hides it from you.' },
   { id: 'earn-paid', question: 'How do I earn and get paid?', answer: 'You earn a commission on every completed delivery. Earnings collect under Earnings & Payouts. Add a verified bank account, then tap "Request payout" to move your pending earnings to your bank.' },
@@ -32,14 +33,15 @@ router.get(
 router.get(
   '/config',
   asyncHandler(async (_req: Request, res: Response) => {
+    // The phone line and its hours are set in the admin console (lib/settings.ts). With no number
+    // the app offers chat in place of a call; the hours are said only if they are set.
+    const { support } = await getSettings();
     res.json({
       success: true,
       data: {
-        // No made-up number: until SUPPORT_PHONE is set the app offers chat in place of a call.
-        phone: process.env.SUPPORT_PHONE || null,
+        phone: support.phone,
         email: process.env.SUPPORT_EMAIL || 'support@tunnel-xpress.com',
-        // When the line is answered, in words ("24/7", "8am to 8pm"). Said only if it is set.
-        hours: process.env.SUPPORT_HOURS || null,
+        hours: support.hours,
       },
     });
   })

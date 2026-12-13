@@ -34,6 +34,8 @@ import { FAKE_PAYMENTS, verifyPaystackTransaction } from './paystackCharges';
 import { emitDeliveryStatus, emitNotification, emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 import { IS_PAY_RIDER, PAY_RIDER, isPayRider } from './payMarks';
 import { assertCanTake, chargeMissedCommissions, commissionOf } from './riderWallet';
+import { awardTopRider } from './promotions';
+import { releaseAbandonedHolds } from './couponPart';
 
 export const AFTER_RIDER = 'AFTER_RIDER';
 export const BEFORE_RIDER = 'BEFORE_RIDER';
@@ -421,6 +423,10 @@ async function tick() {
     await releaseLapsedHolds();
     await closeUnansweredOrders();
     if (config.payRider.enabled) await chargeMissedCommissions();
+    // Coupon balance held for a payment that was never made, on an order since cancelled, goes back.
+    await releaseAbandonedHolds();
+    // The weekly Top Rider Reward: does nothing unless that promotion is on and a week has just ended.
+    await awardTopRider(emitNotification);
   } catch (err) {
     console.error('[order payment] timer failed:', (err as Error).message);
   } finally {

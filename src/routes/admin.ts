@@ -4,13 +4,15 @@ import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate, requireRole } from '../middleware/auth';
 import { emitDeliveryStatus, emitNotification, emitSupportMessage, isUserInRoom } from '../socket';
-import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
+import { refundDeliveryPayment, refundWords } from '../lib/refunds';
 import { isChecking, queueDocumentCheck, queueUnchecked } from '../lib/documentCheck';
 import { config } from '../config';
 import { earlierShareOf, riderShareFor } from '../lib/commission';
 import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
 import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
 import { DEFAULT_REJECTION, openNin } from '../lib/identity';
+import { getSettings, saveSettings } from '../lib/settings';
+import { awardTopRider, describePromotions, isPromoId } from '../lib/promotions';
 
 const router = Router();
 router.use(authenticate, requireRole('ADMIN'));
@@ -339,13 +341,15 @@ router.get(
 router.get(
   '/customer-verifications',
   asyncHandler(async (_req: Request, res: Response) => {
-    const who = { select: { id: true, firstName: true, lastName: true, email: true, phone: true, createdAt: true } };
+    const who = { select: { id: true, firstName: true, lastName: true, email: true, phone: true, createdAt: true, role: true } };
     const [waiting, decided] = await Promise.all([
       prisma.customerVerification.findMany({ where: { status: 'PENDING' }, orderBy: { submittedAt: 'asc' }, include: { user: who } }),
       prisma.customerVerification.findMany({ where: { status: { in: ['APPROVED', 'REJECTED'] } }, orderBy: { reviewedAt: 'desc' }, take: 50, include: { user: who } }),
     ]);
     const row = (v: (typeof waiting)[number]) => ({
       userId: v.userId,
+      // CUSTOMER or RIDER: a rider cannot go online until their NIN is approved.
+      role: v.user.role,
       name: fullName(v.user),
       email: v.user.email,
       phone: v.user.phone,
@@ -389,10 +393,13 @@ router.patch(
       where: { userId },
       data: { status: approved ? 'APPROVED' : 'REJECTED', rejectionReason: approved ? null : reason || DEFAULT_REJECTION, reviewedAt: new Date() },
     });
+    const person = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
     emitNotification(userId, {
       type: 'SYSTEM',
       title: approved ? 'Identity verified' : 'Identity check not passed',
-      body: approved ? 'Your account has been verified.' : updated.rejectionReason || DEFAULT_REJECTION,
+      body: approved
+        ? person?.role === 'RIDER' ? 'Your NIN has been verified. You can now go online.' : 'Your account has been verified.'
+        : updated.rejectionReason || DEFAULT_REJECTION,
       data: { kind: 'CUSTOMER_VERIFICATION', status: updated.status },
     });
     res.json({ success: true, data: { userId, status: updated.status } });
@@ -606,7 +613,7 @@ router.patch(
     });
 
     const refund = await refundDeliveryPayment(delivery.id);
-    const refundNote = refundMessage(refund, delivery.totalFee);
+    const refundNote = await refundWords(delivery.id, refund, delivery.totalFee);
 
     emitDeliveryStatus(delivery.id, 'CANCELLED');
     emitNotification(delivery.customerId, {
@@ -848,6 +855,84 @@ router.get(
   asyncHandler(async (_req: Request, res: Response) => {
     const promos = await prisma.promoBanner.findMany({ orderBy: [{ isActive: 'desc' }, { priority: 'desc' }, { createdAt: 'desc' }] });
     res.json({ success: true, data: promos });
+  })
+);
+
+// ─── SETTINGS (support line, NIN rules, links) ──────────
+// Changed here, they take effect at once: no deploy and no app release (lib/settings.ts).
+router.get(
+  '/settings',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const { support, nin, links } = await getSettings();
+    res.json({ success: true, data: { support, nin, links } });
+  })
+);
+
+router.put(
+  '/settings',
+  asyncHandler(async (req: Request, res: Response) => {
+    const { support, nin, links } = (req.body ?? {}) as Record<string, unknown>;
+    let saved;
+    try {
+      saved = await saveSettings({ ...(support ? { support } : {}), ...(nin ? { nin } : {}), ...(links ? { links } : {}) });
+    } catch (err) {
+      throw new AppError((err as Error).message, 400);
+    }
+    res.json({ success: true, data: { support: saved.support, nin: saved.nin, links: saved.links } });
+  })
+);
+
+// ─── PROMOTIONS (the ten designed ones, each with a rule) ─
+// All are off until switched on here. `rule` says in plain words what each one does with its
+// present numbers (lib/promotions.ts).
+router.get(
+  '/promotions',
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ success: true, data: await describePromotions() });
+  })
+);
+
+router.put(
+  '/promotions/:id',
+  asyncHandler(async (req: Request, res: Response) => {
+    const id = String(req.params.id).toUpperCase();
+    if (!isPromoId(id)) throw new AppError('Unknown promotion', 404);
+    const body = (req.body ?? {}) as { enabled?: unknown; params?: unknown };
+    const before = (await describePromotions()).find((p) => p.id === id)!;
+    const patch: Record<string, unknown> = {};
+    if (typeof body.enabled === 'boolean') {
+      patch.enabled = body.enabled;
+      // When it was switched on: a weekly reward is only given for weeks that ended after this.
+      if (body.enabled && !before.enabled) patch.since = new Date().toISOString();
+    }
+    if (body.params && typeof body.params === 'object' && !Array.isArray(body.params)) {
+      for (const [k, v] of Object.entries(body.params as Record<string, unknown>)) {
+        if (!(k in before.limits)) throw new AppError(`"${k}" is not a number of this promotion`, 400);
+        const spec = (before.limits as Record<string, [number, number, number] | boolean>)[k];
+        if (typeof spec === 'boolean') {
+          if (typeof v !== 'boolean') throw new AppError(`"${k}" must be on or off`, 400);
+        } else if (typeof v !== 'number' || !Number.isFinite(v) || v < spec[1] || v > spec[2]) {
+          throw new AppError(`"${k}" must be a number from ${spec[1]} to ${spec[2]}`, 400);
+        }
+        patch[k] = v;
+      }
+    }
+    if (!Object.keys(patch).length) throw new AppError('Nothing to change', 400);
+    try {
+      await saveSettings({ promotions: { [id]: patch } });
+    } catch (err) {
+      throw new AppError((err as Error).message, 400);
+    }
+    res.json({ success: true, data: (await describePromotions()).find((p) => p.id === id) });
+  })
+);
+
+// The weekly Top Rider Reward runs by itself on the server's timer; this runs the same check now.
+router.post(
+  '/promotions/run-weekly',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const winner = await awardTopRider(emitNotification);
+    res.json({ success: true, data: { rewardedRiderId: winner } });
   })
 );
 

@@ -12,6 +12,12 @@ import { FAKE_PAYMENTS, chargeAuthorization, chargeBankTransfer, initializePayst
 import { isAwaitingPayment, isUnpaid, settlePaid } from '../lib/orderPayment';
 import { refundDeliveryPayment } from '../lib/refunds';
 import { creditTopUp, isTopUpRef, payDeliveryFromWallet, requireWallet } from '../lib/customerWallet';
+import { setCouponHold } from '../lib/couponPart';
+import { rememberCard } from '../lib/savedCards';
+import { metaOf } from '../lib/payMarks';
+import { Prisma } from '@prisma/client';
+
+const naira = (amount: number) => `₦${Math.round(amount).toLocaleString('en-NG')}`;
 
 const router = Router();
 
@@ -26,7 +32,8 @@ router.post(
   '/initialize',
   validate(initPaymentSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    const { deliveryId, method, savedCardId } = req.body;
+    const { deliveryId, savedCardId } = req.body;
+    let method: string = req.body.method;
 
     const delivery = await prisma.delivery.findUnique({
       where: { id: deliveryId },
@@ -61,6 +68,23 @@ router.post(
 
     const reference = `TXN_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
+    // ─── PART PAID WITH COUPON ──────────────────────────
+    // The customer may put some coupon balance towards the fee and pay the rest another way
+    // (lib/couponPart.ts). The coupon part is held now; `due` is what is left for `method`.
+    // Called on every start, so choosing again replaces (or drops) an earlier hold.
+    const userId = req.user!.userId;
+    let part = method === 'WALLET' ? 0 : Math.min(Math.floor(Number(req.body.couponAmount) || 0), Math.floor(delivery.totalFee));
+    if (part > 0 && part >= delivery.totalFee) {
+      // The coupon covers all of it: an ordinary coupon payment.
+      method = 'WALLET';
+      part = 0;
+    }
+    if (!(await setCouponHold(deliveryId, userId, part))) {
+      throw new AppError(`Your coupon balance is less than ${naira(part)}. Please check it and try again.`, 400);
+    }
+    const due = delivery.totalFee - part;
+    const dropHold = () => (part > 0 ? setCouponHold(deliveryId, userId, 0).catch(() => false) : Promise.resolve(true));
+
     // ─── WALLET / COUPON ────────────────────────────────
     // Paid from the user's earned balance — no Paystack involved. The
     // conditional decrement makes a double-tap or race unable to overdraw.
@@ -73,8 +97,8 @@ router.post(
         if (debit.count === 0) return null;
         return tx.payment.upsert({
           where: { deliveryId },
-          update: { amount: delivery.totalFee, method, status: 'SUCCESS', paystackRef: reference },
-          create: { deliveryId, userId: req.user!.userId, amount: delivery.totalFee, method, status: 'SUCCESS', paystackRef: reference },
+          update: { amount: delivery.totalFee, method: 'WALLET', status: 'SUCCESS', paystackRef: reference },
+          create: { deliveryId, userId: req.user!.userId, amount: delivery.totalFee, method: 'WALLET', status: 'SUCCESS', paystackRef: reference },
         });
       });
       if (!paid) throw new AppError('Your coupon balance is not enough for this delivery. Please choose another payment method.', 400);
@@ -90,13 +114,16 @@ router.post(
     // Paid from money the customer has put in their wallet (lib/customerWallet.ts). No Paystack.
     if (method === 'WALLET_BALANCE') {
       requireWallet();
-      const paid = await payDeliveryFromWallet(delivery, reference);
-      if (!paid) throw new AppError('Your wallet balance is not enough for this delivery. Add money to your wallet, or choose another payment method.', 400);
+      const paid = await payDeliveryFromWallet(delivery, reference, due);
+      if (!paid) {
+        await dropHold();
+        throw new AppError('Your wallet balance is not enough for this delivery. Add money to your wallet, or choose another payment method.', 400);
+      }
       if ((await settlePaid(deliveryId)) === 'stray') {
         await refundDeliveryPayment(deliveryId);
         throw new AppError('This order is no longer waiting for payment. The money is back in your wallet.', 409);
       }
-      return res.json({ success: true, data: { payment: paid, requiresAction: false, reference } });
+      return res.json({ success: true, data: { payment: paid, requiresAction: false, reference, couponPart: part } });
     }
 
     // ─── FAKE MODE ──────────────────────────────────────
@@ -105,16 +132,16 @@ router.post(
       const payment = await prisma.payment.upsert({
         where: { deliveryId },
         update: {
-          amount: delivery.totalFee,
-          method,
+          amount: due,
+          method: method as any,
           status: 'SUCCESS',
           paystackRef: reference,
         },
         create: {
           deliveryId,
           userId: req.user!.userId,
-          amount: delivery.totalFee,
-          method,
+          amount: due,
+          method: method as any,
           status: 'SUCCESS',
           paystackRef: reference,
         },
@@ -129,6 +156,7 @@ router.post(
           requiresAction: false,
           reference,
           fake: true,
+          couponPart: part,
         },
       });
     }
@@ -139,21 +167,26 @@ router.post(
         where: { id: savedCardId, userId: req.user!.userId },
       });
 
-      if (!savedCard) throw new AppError('Saved card not found', 404);
+      if (!savedCard) {
+        await dropHold();
+        throw new AppError('Saved card not found', 404);
+      }
 
       // Charge the authorization
       const chargeResponse = await chargeAuthorization(
         savedCard.authCode,
         user!.email!,
-        delivery.totalFee * 100, // Paystack uses kobo
+        Math.round(due * 100), // Paystack uses kobo
         reference
-      );
+      ).catch(() => ({ success: false, data: null as any }));
+      // A card that was not charged must not keep the coupon part tied up.
+      if (!chargeResponse.success) await dropHold();
 
       const payment = await prisma.payment.upsert({
         where: { deliveryId },
         update: {
-          amount: delivery.totalFee,
-          method,
+          amount: due,
+          method: 'CARD',
           status: chargeResponse.success ? 'SUCCESS' : 'FAILED',
           paystackRef: reference,
           paystackAuthCode: savedCard.authCode,
@@ -161,8 +194,8 @@ router.post(
         create: {
           deliveryId,
           userId: req.user!.userId,
-          amount: delivery.totalFee,
-          method,
+          amount: due,
+          method: 'CARD',
           status: chargeResponse.success ? 'SUCCESS' : 'FAILED',
           paystackRef: reference,
           paystackAuthCode: savedCard.authCode,
@@ -173,9 +206,13 @@ router.post(
 
       return res.json({
         success: chargeResponse.success,
+        message: chargeResponse.success ? undefined : chargeResponse.data?.gateway_response || 'Your card was not charged. Please try again or pay another way.',
         data: {
           payment,
           requiresAction: false,
+          reference,
+          couponPart: chargeResponse.success ? part : 0,
+          card: { last4: savedCard.last4, brand: savedCard.brand },
         },
       });
     }
@@ -187,14 +224,14 @@ router.post(
     if (method === 'BANK_TRANSFER' || method === 'OPAY') {
       const charge = await chargeBankTransfer(
         user!.email!,
-        delivery.totalFee * 100,
+        Math.round(due * 100),
         reference,
         { deliveryId, userId: req.user!.userId },
       );
       const payment = await prisma.payment.upsert({
         where: { deliveryId },
-        update: { amount: delivery.totalFee, method, paystackRef: reference, status: 'PENDING' },
-        create: { deliveryId, userId: req.user!.userId, amount: delivery.totalFee, method, paystackRef: reference },
+        update: { amount: due, method: method as 'BANK_TRANSFER' | 'OPAY', paystackRef: reference, status: 'PENDING' },
+        create: { deliveryId, userId: req.user!.userId, amount: due, method: method as 'BANK_TRANSFER' | 'OPAY', paystackRef: reference },
       });
       return res.json({
         success: true,
@@ -202,11 +239,12 @@ router.post(
           payment,
           requiresAction: true,
           reference,
+          couponPart: part,
           transfer: {
             bankName: charge.bank?.name,
             accountNumber: charge.account_number,
             accountName: charge.account_name,
-            amount: delivery.totalFee,
+            amount: due,
             expiresAt: charge.account_expires_at,
           },
         },
@@ -218,25 +256,31 @@ router.post(
     // still need transfer/USSD on this page.
     const initResponse = await initializePaystackTransaction(
       user!.email!,
-      delivery.totalFee * 100,
+      Math.round(due * 100),
       reference,
       { deliveryId, userId: req.user!.userId },
     );
 
+    // "Save card for future" is noted on the payment: the card is kept only if the customer asked
+    // (lib/savedCards.ts). Read fresh, so a coupon hold written a moment ago is not lost.
+    const now = await prisma.payment.findUnique({ where: { deliveryId }, select: { metadata: true } });
+    const metadata = { ...(metaOf(now) as Prisma.InputJsonObject), saveCard: req.body.saveCard === true };
     const payment = await prisma.payment.upsert({
       where: { deliveryId },
       update: {
-        amount: delivery.totalFee,
-        method,
+        amount: due,
+        method: 'CARD',
         paystackRef: reference,
         status: 'PENDING',
+        metadata,
       },
       create: {
         deliveryId,
         userId: req.user!.userId,
-        amount: delivery.totalFee,
-        method,
+        amount: due,
+        method: 'CARD',
         paystackRef: reference,
+        metadata,
       },
     });
 
@@ -248,6 +292,7 @@ router.post(
         authorizationUrl: initResponse.authorization_url,
         accessCode: initResponse.access_code,
         reference,
+        couponPart: part,
       },
     });
   })
@@ -305,36 +350,14 @@ router.post(
       });
       if (first.count === 1) await settlePaid(payment.deliveryId);
 
-      // Save card if reusable
-      if (verification.authorization?.reusable && verification.authorization?.authorization_code) {
-        const auth = verification.authorization;
-        const existing = await prisma.savedCard.findFirst({
-          where: {
-            userId: payment.userId,
-            last4: auth.last4,
-            brand: auth.brand || auth.card_type,
-          },
-        });
-
-        if (!existing) {
-          await prisma.savedCard.create({
-            data: {
-              userId: payment.userId,
-              last4: auth.last4,
-              brand: auth.brand || auth.card_type,
-              expMonth: parseInt(auth.exp_month, 10),
-              expYear: parseInt(auth.exp_year, 10),
-              authCode: auth.authorization_code,
-              bank: auth.bank,
-            },
-          });
-        }
-      }
+      // Keep the card, if the customer ticked "Save card for future" (lib/savedCards.ts).
+      // `card`: 'saved' | 'already' | 'not_asked' | 'not_reusable', so the app can say which.
+      const card = await rememberCard(payment, verification.authorization).catch(() => 'not_reusable' as const);
 
       return res.json({
         success: true,
         message: 'Payment verified successfully',
-        data: { status: 'SUCCESS', deliveryId: payment.deliveryId },
+        data: { status: 'SUCCESS', deliveryId: payment.deliveryId, card },
       });
     }
 
@@ -406,6 +429,9 @@ router.delete(
 router.patch(
   '/cards/:cardId/default',
   asyncHandler(async (req: Request, res: Response) => {
+    const mine = await prisma.savedCard.findFirst({ where: { id: req.params.cardId as string, userId: req.user!.userId }, select: { id: true } });
+    if (!mine) throw new AppError('Card not found', 404);
+
     // Unset all defaults
     await prisma.savedCard.updateMany({
       where: { userId: req.user!.userId },
@@ -413,8 +439,9 @@ router.patch(
     });
 
     const card = await prisma.savedCard.update({
-      where: { id: req.params.cardId as string },
+      where: { id: mine.id },
       data: { isDefault: true },
+      select: { id: true, last4: true, brand: true, expMonth: true, expYear: true, isDefault: true, bank: true },
     });
 
     res.json({ success: true, data: card });
@@ -473,6 +500,8 @@ export async function handlePaystackWebhook(req: Request, res: Response) {
         // here after the customer has closed the app. Money for an order that is no longer waiting
         // for it (cancelled, say) is reported to the admins; a person decides about the refund.
         if (confirmed.count === 1) await settlePaid(payment.deliveryId);
+        // The customer may have closed the app before it could ask: keep the card here too, if they asked.
+        await rememberCard(payment, event.data.authorization).catch(() => {});
       } else if (isTopUpRef(reference)) {
         // Not a delivery payment: a wallet top-up. Credited once only. (Only top-up references are
         // looked up, so other messages never touch the wallet tables.)

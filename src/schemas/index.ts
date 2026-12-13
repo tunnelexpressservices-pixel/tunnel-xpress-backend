@@ -117,6 +117,8 @@ export const createDeliverySchema = z.object({
   packageImageUrl: z.string().optional(),
   riderType: z.enum(['BIKE', 'CAR', 'VAN']).default('BIKE'),
   specialInstructions: z.string().optional(),
+  // "Fragile" ticked on the package step: the rider is warned to handle it with care.
+  isFragile: z.boolean().optional(),
 
   couponCode: z.string().optional(),
 
@@ -142,6 +144,11 @@ export const initPaymentSchema = z.object({
   deliveryId: z.string().uuid(),
   method: z.enum(['CARD', 'BANK_TRANSFER', 'OPAY', 'WALLET', 'WALLET_BALANCE']).default('CARD'),
   savedCardId: z.string().uuid().optional(),
+  // "Save card for future": keep the card this payment is made with (lib/savedCards.ts).
+  saveCard: z.boolean().optional(),
+  // Naira of coupon balance to put towards this payment; the rest is paid by `method`
+  // (lib/couponPart.ts). Left out or 0: nothing is taken from the coupon balance.
+  couponAmount: z.number().min(0).max(10_000_000).optional(),
 });
 
 export const verifyPaymentSchema = z.object({
@@ -215,6 +222,9 @@ export const calculateFeeSchema = z.object({
   dropoffLat: z.number(),
   dropoffLng: z.number(),
   riderType: z.enum(['BIKE', 'CAR', 'VAN']).default('BIKE'),
+  // Sent when the customer has chosen to pay the rider by hand: promotions that lower the price
+  // only apply to orders paid in the app, so the quote leaves them out.
+  payTiming: z.enum(['AFTER_DELIVERY', 'BEFORE_DELIVERY']).optional(),
 });
 
 // ─── RIDER VERIFICATION (KYC) ───────────────────────────

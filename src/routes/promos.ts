@@ -5,6 +5,7 @@ import { validate } from '../middleware/validate';
 import { authenticate, requireRole } from '../middleware/auth';
 import { applyCouponSchema } from '../schemas';
 import { AppError } from '../lib/errors';
+import { promoBanners } from '../lib/promotions';
 
 const router = Router();
 
@@ -49,11 +50,14 @@ router.get(
   '/banners',
   asyncHandler(async (req: Request, res: Response) => {
     const audience = String(req.query.audience || 'ALL').toUpperCase();
+    // Promotions that are switched on (lib/promotions.ts) come first. None are on unless the team
+    // has switched one on in the admin console.
+    const running = await promoBanners(audience).catch(() => []);
     const banners = await activePromos(audience);
     if (banners.length === 0) {
-      return res.json({ success: true, data: audience === 'RIDER' ? DEFAULT_RIDER_PROMOS : DEFAULT_CUSTOMER_PROMOS });
+      return res.json({ success: true, data: [...running, ...(audience === 'RIDER' ? DEFAULT_RIDER_PROMOS : DEFAULT_CUSTOMER_PROMOS)] });
     }
-    res.json({ success: true, data: banners });
+    res.json({ success: true, data: [...running, ...banners] });
   })
 );
 

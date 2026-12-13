@@ -255,8 +255,10 @@ export async function confirmTopUp(reference: string, userId: string): Promise<{
 export async function payDeliveryFromWallet(
   delivery: { id: string; orderTag: string; totalFee: number; customerId: string; payment?: PaymentMeta },
   reference: string,
+  // What to take from the wallet. Less than the fee when part of it is paid with coupon balance.
+  due: number = delivery.totalFee,
 ) {
-  const amount = delivery.totalFee;
+  const amount = due;
   try {
     return await prisma.$transaction(async (tx) => {
       const debit = await tx.fundedWallet.updateMany({
@@ -267,7 +269,9 @@ export async function payDeliveryFromWallet(
       await tx.walletEntry.create({
         data: { userId: delivery.customerId, kind: 'PAYMENT', status: 'SUCCESS', amount, reference: payRef(delivery.id), deliveryId: delivery.id, orderTag: delivery.orderTag },
       });
-      const metadata = fundedMeta(delivery.payment);
+      // Read here, not taken from the caller: a coupon hold may have been written on it a moment ago.
+      const current = await tx.payment.findUnique({ where: { deliveryId: delivery.id }, select: { metadata: true } });
+      const metadata = fundedMeta(current ?? delivery.payment);
       return tx.payment.upsert({
         where: { deliveryId: delivery.id },
         update: { amount, method: 'WALLET', status: 'SUCCESS', paystackRef: reference, metadata },

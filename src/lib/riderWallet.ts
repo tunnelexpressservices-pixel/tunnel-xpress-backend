@@ -27,6 +27,7 @@ import prisma from './prisma';
 import { AppError } from './errors';
 import { config } from '../config';
 import { riderShareOf } from './commission';
+import { commissionWaivedAt } from './promotions';
 import { QUICK_AMOUNTS, ensureWallet, naira } from './customerWallet';
 import { DAILY_PAYMENT, IS_PAY_RIDER, PAY_AS_YOU_GO, PAY_RIDER, metaOf } from './payMarks';
 import { emitNotification } from '../socket';
@@ -141,7 +142,8 @@ export async function assertCanTake(rider: { id: string; userId: string }, order
       403,
     );
   }
-  const fee = commissionOf(order.totalFee);
+  // On a no-commission day (lib/promotions.ts) nothing will be taken for this order.
+  const fee = (await commissionWaivedAt(new Date()).catch(() => false)) ? 0 : commissionOf(order.totalFee);
   if (standing.available < fee) {
     const short = fee - Math.max(0, standing.available);
     throw new AppError(
@@ -158,9 +160,12 @@ export async function assertCanTake(rider: { id: string; userId: string }, order
  * commission comes out of the rider's wallet and the order counts as paid. Once only, however often
  * it is called. Returns the commission taken, or null when it had been taken before.
  */
-export async function chargeCommission(delivery: { id: string; orderTag: string; totalFee: number }, riderUserId: string): Promise<number | null> {
-  const fee = commissionOf(delivery.totalFee);
+export async function chargeCommission(delivery: { id: string; orderTag: string; totalFee: number; deliveredAt?: Date | null }, riderUserId: string): Promise<number | null> {
   const now = new Date();
+  // "Zero Commission Weekend" (lib/promotions.ts): a trip completed on such a day is recorded as
+  // settled with nothing taken. Judged by when it was delivered, so the safety net below agrees.
+  const waived = await commissionWaivedAt(delivery.deliveredAt ?? now).catch(() => false);
+  const fee = waived ? 0 : commissionOf(delivery.totalFee);
   let balance = 0;
   try {
     balance = await prisma.$transaction(async (tx) => {
@@ -191,6 +196,15 @@ export async function chargeCommission(delivery: { id: string; orderTag: string;
     throw err;
   }
 
+  if (waived) {
+    emitNotification(riderUserId, {
+      type: 'PAYMENT',
+      title: 'Zero Commission Weekend',
+      body: `No commission was taken for trip ${delivery.orderTag}: you keep everything the customer paid you.`,
+      data: { deliveryId: delivery.id },
+    }).catch(() => {});
+    return 0;
+  }
   emitNotification(riderUserId, {
     type: 'PAYMENT',
     title: 'Fee deducted',
@@ -215,7 +229,7 @@ export async function chargeCommission(delivery: { id: string; orderTag: string;
 export async function chargeMissedCommissions(): Promise<number> {
   const missed = await prisma.delivery.findMany({
     where: { status: 'DELIVERED', riderId: { not: null }, payment: { is: { status: 'PENDING', metadata: { path: ['timing'], equals: PAY_RIDER } } } },
-    select: { id: true, orderTag: true, totalFee: true, rider: { select: { userId: true } } },
+    select: { id: true, orderTag: true, totalFee: true, deliveredAt: true, rider: { select: { userId: true } } },
     take: 20,
   });
   let charged = 0;

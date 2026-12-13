@@ -11,12 +11,14 @@ import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders
 import { AFTER_RIDER, BEFORE_RIDER, MAX_OPEN_UNPAID, UNPAID, isAwaitingPayment, isUnpaid, payFacts } from '../lib/orderPayment';
 import { config } from '../config';
 import { submitRating } from '../lib/ratings';
-import { refundDeliveryPayment, refundMessage } from '../lib/refunds';
+import { refundDeliveryPayment, refundWords } from '../lib/refunds';
 import { MAP_FRESH_FOR, isOnDelivery, positionOf } from '../lib/riderPosition';
 import { AFTER_DELIVERY, FUNDED, PAY_RIDER_CLOSED_MESSAGE, isFunded } from '../lib/customerWallet';
 import { IS_PAY_RIDER, MAX_OPEN_PAY_RIDER, PAY_RIDER, isPayRider } from '../lib/riderWallet';
+import { anyPricePromotion, lockCustomer, priceCutFor, type PriceCut } from '../lib/promotions';
+import { requireNin } from '../lib/ninGate';
 import { z } from 'zod';
-import { DeliveryStatus } from '@prisma/client';
+import { DeliveryStatus, Prisma } from '@prisma/client';
 
 const DELIVERY_STATES: string[] = Object.values(DeliveryStatus);
 
@@ -45,7 +47,7 @@ router.post(
   '/calculate-fee',
   validate(calculateFeeSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    const { pickupLat, pickupLng, dropoffLat, dropoffLng, riderType } = req.body;
+    const { pickupLat, pickupLng, dropoffLat, dropoffLng, riderType, payTiming } = req.body;
 
     const distanceKm = tripDistanceKm(pickupLat, pickupLng, dropoffLat, dropoffLng);
 
@@ -54,12 +56,17 @@ router.post(
     const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
     const estimatedMinutes = estimateDeliveryTime(distanceKm);
 
+    // A promotion that would lower this customer's price, if one is running (lib/promotions.ts).
+    // `totalFee` stays the full fee; `promo.total` is what the customer would pay.
+    const cut = await priceCutFor(req.user!.userId, fee.totalFee, { payInApp: payTiming !== AFTER_DELIVERY }).catch(() => null);
+
     res.json({
       success: true,
       data: {
         distanceKm: Math.round(distanceKm * 10) / 10,
         estimatedMinutes,
         ...fee,
+        promo: cut ? { ...cut, total: fee.totalFee - cut.discount } : null,
         // When this customer will be asked to pay, so the app can say so before the order is made.
         payTiming: config.payAfterRider.enabled ? AFTER_RIDER : BEFORE_RIDER,
         payWindowMinutes: config.payAfterRider.windowMinutes,
@@ -88,6 +95,10 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const data = req.body;
     const customerId = req.user!.userId;
+
+    // A verified NIN before ordering, where that rule is switched on (lib/ninGate.ts). It is off
+    // unless the team turns it on in the admin console.
+    await requireNin(req, customerId, 'customer');
 
     // Calculate distance & fee
     const distanceKm = tripDistanceKm(data.pickupLat, data.pickupLng, data.dropoffLat, data.dropoffLng);
@@ -151,11 +162,19 @@ router.post(
 
     const orderTag = await generateOrderTag();
 
-    const delivery = await prisma.delivery.create({
+    // `cut`: a promotion's discount (lib/promotions.ts). An order it makes free has nothing left to
+    // pay, so it goes to riders at once and counts as paid.
+    const make = (db: Prisma.TransactionClient | typeof prisma, cut: PriceCut | null) => {
+      if (cut) discountAmount = cut.discount;
+      const free = !!cut && fee.totalFee - discountAmount <= 0;
+      return db.delivery.create({
       data: {
         orderTag,
         customerId,
-        status: riderFirst || payRider ? 'FINDING_RIDER' : 'PENDING_PAYMENT',
+        status: riderFirst || payRider || free ? 'FINDING_RIDER' : 'PENDING_PAYMENT',
+        ...(free ? { paidAt: new Date() } : {}),
+        promoId: cut?.id,
+        isFragile: data.isFragile === true,
         pickupAddress: data.pickupAddress,
         pickupLat: data.pickupLat,
         pickupLng: data.pickupLng,
@@ -186,7 +205,9 @@ router.post(
         pickupCode: generateCode(),
         dropoffCode: generateCode(),
         // The mark of a rider-first order: its payment record exists from the start, still to be paid.
-        ...(riderFirst
+        ...(free
+          ? { payment: { create: { userId: customerId, amount: 0, method: 'WALLET', status: 'SUCCESS', metadata: { promo: cut!.id, free: true } } } }
+          : riderFirst
           ? {
               payment: {
                 create: {
@@ -207,9 +228,20 @@ router.post(
           : {}),
       },
       include: { payment: { select: { status: true, metadata: true } } },
-    });
+      });
+    };
 
-    if (riderFirst || payRider) {
+    // With a price promotion running, this customer's orders are priced one at a time, so two sent
+    // in the same moment cannot both be "the first". A coupon code and a promotion never add up.
+    const promoPossible = !payRider && !couponId && (await anyPricePromotion().catch(() => false));
+    const delivery = promoPossible
+      ? await prisma.$transaction(async (tx) => {
+          await lockCustomer(tx, customerId);
+          return make(tx, await priceCutFor(customerId, fee.totalFee, { payInApp: true, db: tx }));
+        })
+      : await make(prisma, null);
+
+    if (riderFirst || payRider || delivery.paidAt) {
       // Riders are called now. Rider-first: the customer pays when one of them has accepted.
       // Pay after delivery: the customer pays that rider when the package arrives.
       emitToRiders('rider:newDelivery', {
@@ -222,7 +254,8 @@ router.post(
     const { payment, ...order } = delivery;
     res.status(201).json({
       success: true,
-      data: { ...order, ...payFacts(delivery) },
+      // `fullFee`: the fee before a promotion's discount; equal to `totalFee` when there is none.
+      data: { ...order, ...payFacts(delivery), fullFee: order.totalFee + (order.promoId ? order.discountAmount : 0) },
     });
   })
 );
@@ -379,7 +412,7 @@ router.post(
 
     // Paid orders are refunded in full.
     const refund = await refundDeliveryPayment(delivery.id);
-    const refundNote = refundMessage(refund, delivery.totalFee);
+    const refundNote = await refundWords(delivery.id, refund, delivery.totalFee);
     if (refundNote) {
       emitNotification(delivery.customerId, {
         type: 'PAYMENT',
