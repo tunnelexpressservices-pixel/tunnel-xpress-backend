@@ -277,6 +277,28 @@ export async function priceCutFor(customerId: string, fullFee: number, opts: { p
 }
 
 /**
+ * The one line for the top of the screen a banner opens ("Promo: Free Delivery (₦0) on this order"),
+ * or null. Only what is true for this person now: a customer who has used today's free delivery, or
+ * who is not on a first order, gets no line, whichever banner they tapped. Where a better price cut
+ * than the tapped one applies, its line is the one returned, because that is what the order gets.
+ */
+export async function stripFor(user: { id: string; role: string }, asked?: string): Promise<{ promoId: PromoId; strip: string; kind: Def['kind'] } | null> {
+  const on = await running();
+  if (on.size === 0) return null;
+  const tapped = asked && isPromoId(asked) ? on.get(asked) : undefined;
+  const lineOf = (r: Running) => {
+    const s = r.def.strip(r.params);
+    return s ? { promoId: r.def.id, strip: s, kind: r.def.kind } : null;
+  };
+  if (user.role === 'RIDER') return tapped && tapped.def.audience === 'RIDER' ? lineOf(tapped) : null;
+  if (user.role !== 'CUSTOMER') return null;
+  if (tapped && tapped.def.audience === 'CUSTOMER' && tapped.def.kind === 'BANNER') return lineOf(tapped);
+  // The fee is not known on the first screen: any fee shows which promotion would apply.
+  const cut = await priceCutFor(user.id, 1000, { payInApp: true });
+  return cut?.strip ? { promoId: cut.id, strip: cut.strip, kind: 'PRICE' } : null;
+}
+
+/**
  * One customer's orders are priced one at a time while a price promotion is on, so two orders sent
  * in the same moment cannot both be "the first of the day". Held until the transaction ends.
  */

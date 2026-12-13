@@ -5,7 +5,7 @@ import { validate } from '../middleware/validate';
 import { authenticate, requireRole } from '../middleware/auth';
 import { applyCouponSchema } from '../schemas';
 import { AppError } from '../lib/errors';
-import { promoBanners } from '../lib/promotions';
+import { promoBanners, stripFor } from '../lib/promotions';
 
 const router = Router();
 
@@ -26,6 +26,18 @@ const DEFAULT_CUSTOMER_PROMOS = [
   promo({ id: 'default-send', slug: 'send-a-package', title: 'Send a package across Lagos', subtitle: 'Book a rider and follow the delivery live on the map.', audience: 'CUSTOMER', ctaLabel: 'Order now', ctaDeepLink: '/delivery/pickup', linkUrl: '/delivery/pickup', priority: 100, sortOrder: 0 }),
   promo({ id: 'default-customer-refer', slug: 'refer-earn', title: 'Refer & Earn ₦1,000', subtitle: 'Invite a friend — you both get ₦1,000 delivery credit after their first delivery.', audience: 'CUSTOMER', ctaLabel: 'Invite friends', ctaDeepLink: '/referrals', linkUrl: '/referrals', priority: 90, sortOrder: 1 }),
 ];
+
+// ─── THE PROMOTION LINE FOR THE SCREEN A BANNER OPENS ───
+// ?promo=C1 (the banner that was tapped; optional). Null when no promotion applies to this person.
+router.get(
+  '/strip',
+  authenticate,
+  asyncHandler(async (req: Request, res: Response) => {
+    const asked = typeof req.query.promo === 'string' ? req.query.promo.toUpperCase() : undefined;
+    const line = await stripFor({ id: req.user!.userId, role: req.user!.role }, asked);
+    res.json({ success: true, data: line });
+  }),
+);
 
 /** Active promos for an audience, highest-priority / newest first. */
 async function activePromos(audience: string) {
