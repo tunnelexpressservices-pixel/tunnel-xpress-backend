@@ -160,7 +160,7 @@ router.post(
       }
     }
 
-    const orderTag = await generateOrderTag();
+    let orderTag = await generateOrderTag();
 
     // `cut`: a promotion's discount (lib/promotions.ts). An order it makes free has nothing left to
     // pay, so it goes to riders at once and counts as paid.
@@ -234,12 +234,25 @@ router.post(
     // With a price promotion running, this customer's orders are priced one at a time, so two sent
     // in the same moment cannot both be "the first". A coupon code and a promotion never add up.
     const promoPossible = !payRider && !couponId && (await anyPricePromotion().catch(() => false));
-    const delivery = promoPossible
-      ? await prisma.$transaction(async (tx) => {
-          await lockCustomer(tx, customerId);
-          return make(tx, await priceCutFor(customerId, fee.totalFee, { payInApp: true, db: tx }));
-        })
-      : await make(prisma, null);
+    const makeOnce = () =>
+      promoPossible
+        ? prisma.$transaction(async (tx) => {
+            await lockCustomer(tx, customerId);
+            return make(tx, await priceCutFor(customerId, fee.totalFee, { payInApp: true, db: tx }));
+          })
+        : make(prisma, null);
+    // Two orders made in the same moment are given the same tag, and the database refuses the
+    // second: it is simply given another one (lib/generators.ts), not an error.
+    let delivery: Awaited<ReturnType<typeof makeOnce>> | undefined;
+    for (let attempt = 0; !delivery; attempt++) {
+      try {
+        delivery = await makeOnce();
+      } catch (err) {
+        const tagClash = err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002' && String(err.meta?.target ?? '').includes('orderTag');
+        if (!tagClash || attempt >= 6) throw err;
+        orderTag = await generateOrderTag(attempt + 1);
+      }
+    }
 
     if (riderFirst || payRider || delivery.paidAt) {
       // Riders are called now. Rider-first: the customer pays when one of them has accepted.

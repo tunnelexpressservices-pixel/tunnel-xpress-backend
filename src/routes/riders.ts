@@ -18,6 +18,8 @@ import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { payBase, riderShareFor, riderShareOf } from '../lib/commission';
 import { commissionWaivedAt, rewardRiderForDelivery } from '../lib/promotions';
 import { ninFacts, requireNin } from '../lib/ninGate';
+import { REPORT_LINK_MINUTES, paidHistory, reportToken } from '../lib/earningsReport';
+import { serverBase } from './public';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace, kmBetween } from '../lib/riderPosition';
 import { isUnpaid, assignRider, isAwaitingPayment, payFacts } from '../lib/orderPayment';
 import { chargeCommission, commissionOf, earningMark, isPayRider, riderStanding, takesPayRider } from '../lib/riderWallet';
@@ -770,40 +772,9 @@ router.get(
     const hasPayoutDetails = !!account && account.status === 'VERIFIED';
 
     if (range === 'paid') {
-      // Payouts are recorded here only when money has actually been sent
-      // (operations, or a future Paystack transfer job) — never simulated.
-      // Only money that has landed. A withdrawal that failed, or is still on its way, is not "paid"
-      // (the app lists every row here as Paid).
-      const payouts = await prisma.payout.findMany({
-        where: { riderProfileId: profile.id, status: 'PAID' },
-        orderBy: { createdAt: 'desc' },
-        take: 100,
-      });
-      const totalPaid = payouts.reduce((s, p) => s + p.amount, 0);
-      // Group payouts by month label.
-      const groups: Record<string, { month: string; total: number; distanceKm: number; payouts: any[] }> = {};
-      const monthOf: Record<string, string> = {};
-      for (const p of payouts) {
-        const key = p.periodMonth || p.createdAt.toISOString().slice(0, 7);
-        monthOf[p.id] = key;
-        if (!groups[key]) groups[key] = { month: key, total: 0, distanceKm: 0, payouts: [] };
-        groups[key].total += p.amount;
-        groups[key].payouts.push({ id: p.id, date: p.createdAt, reference: p.reference, amount: p.amount, status: p.status });
-      }
-      // The distance ridden for the money in each payout, for the "Total Distance" column.
-      if (payouts.length) {
-        const km = await prisma.riderEarning.groupBy({
-          by: ['payoutId'],
-          where: { riderProfileId: profile.id, payoutId: { in: payouts.map((p) => p.id) } },
-          _sum: { distanceKm: true },
-        });
-        for (const row of km) {
-          const key = row.payoutId ? monthOf[row.payoutId] : undefined;
-          if (key) groups[key].distanceKm += row._sum.distanceKm ?? 0;
-        }
-        for (const g of Object.values(groups)) g.distanceKm = Math.round(g.distanceKm * 10) / 10;
-      }
-      return res.json({ success: true, data: { totalPaid, history: Object.values(groups), hasPayoutDetails } });
+      // Payouts are recorded only when money has actually been sent (lib/earningsReport.ts).
+      const { totalPaid, history } = await paidHistory(profile.id);
+      return res.json({ success: true, data: { totalPaid, history, hasPayoutDetails } });
     }
 
     const earnings = await prisma.riderEarning.findMany({
@@ -842,6 +813,19 @@ router.get(
     const deltaPct = yestSum > 0 ? Math.round(((todaySum - yestSum) / yestSum) * 100) : null;
 
     res.json({ success: true, data: { totalPending, breakdown, hasPayoutDetails, deltaPct, withdrawal } });
+  })
+);
+
+// ─── EARNINGS REPORT (a PDF file) ───────────────────────
+// "Download report": the app asks for a link and opens it in the phone's browser, which saves the
+// file. The link works for ten minutes and only for this rider's report (lib/earningsReport.ts).
+router.post(
+  '/earnings/report-link',
+  asyncHandler(async (req: Request, res: Response) => {
+    const profile = await getRiderProfile(req.user!.userId);
+    if (!profile) throw new AppError('Not a rider account', 403);
+    const url = `${serverBase(req)}/api/reports/earnings.pdf?token=${encodeURIComponent(reportToken(profile.id))}`;
+    res.json({ success: true, data: { url, minutes: REPORT_LINK_MINUTES } });
   })
 );
 

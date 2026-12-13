@@ -4,6 +4,7 @@ import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { REFERRAL_BONUS } from '../lib/referralReward';
+import { referralLinkFor } from './public';
 
 const router = Router();
 
@@ -32,6 +33,8 @@ router.get(
       success: true,
       data: {
         referralCode: user?.referralCode,
+        // The link to share: it opens a page that hands the code to the app (routes/public.ts).
+        link: user?.referralCode ? await referralLinkFor(req, user.referralCode) : null,
         stats: {
           totalReferrals,
           paidReferrals,

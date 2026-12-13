@@ -24,6 +24,7 @@ import riderRoutes from './routes/riders';
 import ratingRoutes from './routes/ratings';
 import bankRoutes from './routes/banks';
 import geocodeRoutes from './routes/geocode';
+import { referralPage, reports } from './routes/public';
 import { verifyEmailTransport, sendEmail, lastEmailFailure } from './lib/email';
 
 const app = express();
@@ -130,6 +131,9 @@ app.use('/api/riders', riderRoutes);
 app.use('/api/ratings', ratingRoutes);
 app.use('/api/banks', bankRoutes);
 app.use('/api/geocode', geocodeRoutes);
+// Opened in a browser, with no sign-in: the earnings report file and the referral link's page.
+app.use('/api/reports', reports);
+app.use('/r', referralPage);
 
 // ─── ERROR HANDLING ─────────────────────────────────────
 
