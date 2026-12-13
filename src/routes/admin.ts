@@ -919,6 +919,11 @@ router.put(
       }
     }
     if (!Object.keys(patch).length) throw new AppError('Nothing to change', 400);
+    // A weekend promotion with neither day chosen would promise something and give nothing.
+    const after = { ...(before.params as Record<string, unknown>), ...patch };
+    if ('saturday' in before.limits && 'sunday' in before.limits && after.saturday === false && after.sunday === false) {
+      throw new AppError('Choose at least one day: Saturday, Sunday or both.', 400);
+    }
     try {
       await saveSettings({ promotions: { [id]: patch } });
     } catch (err) {
