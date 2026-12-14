@@ -40,9 +40,9 @@ export async function ninFacts(req: Request, userId: string, who: 'rider' | 'cus
 
 const WORDS: Record<'rider' | 'customer', Record<Exclude<NinStatus, 'APPROVED'>, string>> = {
   rider: {
-    NONE: 'Add your NIN to go online. Open Account, then Verify Identity.',
+    NONE: 'A verified NIN is needed before you can go online. Add yours now: it takes a minute.',
     PENDING: 'Your NIN is still under review. You can go online as soon as it is approved.',
-    REJECTED: 'Your NIN was not approved. Please send it again from Account, then Verify Identity.',
+    REJECTED: 'Your NIN was not approved. Check the number and send it again.',
   },
   customer: {
     NONE: 'Please verify your account with your NIN before sending a package. Open Account, then NIN Verification.',
