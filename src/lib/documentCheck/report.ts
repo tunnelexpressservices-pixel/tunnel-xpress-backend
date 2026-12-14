@@ -229,7 +229,7 @@ export function buildReport(input: ReportInput): Report {
       'source_unknown',
       'info',
       `No camera details on the ${named(noDetails)}`,
-      `A photo taken with the phone camera carries the phone's make and the time. ${noDetails.length === 1 ? 'This one does' : 'These do'} not, so ${noDetails.length === 1 ? 'it' : 'they'} may be a download or a picture forwarded through WhatsApp, which removes the details. Look a little more closely.`,
+      `A photo taken with the phone camera carries the phone's make and the time. ${noDetails.length === 1 ? 'This one does' : 'These do'} not, so ${noDetails.length === 1 ? 'it' : 'they'} may be a download or a picture forwarded through WhatsApp, which removes the details. Photos taken in the iPhone app also arrive without them, so on its own this proves nothing. Look a little more closely.`,
     );
   }
 

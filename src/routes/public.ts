@@ -55,6 +55,9 @@ export const referralPage = Router();
 // The page a referral link opens. On a phone with the app, "Open the app" hands it the code; on
 // one without, the Play Store listing is opened with the code attached, and the app reads it on
 // its first start. The code is also shown, to type by hand if all else fails.
+// iPhone: the App Store cannot pass a code to a fresh install, so there the app is opened by its
+// own link when it is installed, and otherwise the code is typed in at sign-up. The store button
+// appears once APP_STORE_URL is set (the address exists only after Apple lists the app).
 referralPage.get(
   '/:code',
   asyncHandler(async (req: Request, res: Response) => {
@@ -70,7 +73,23 @@ referralPage.get(
     const open = `intent://r/${encodeURIComponent(shown)}#Intent;scheme=tunnel-express;package=${PACKAGE};S.browser_fallback_url=${encodeURIComponent(play)};end`;
     const bonus = `₦${REFERRAL_BONUS.toLocaleString()}`;
 
+    const iphone = /iPhone|iPad|iPod/i.test(String(req.headers['user-agent'] || ''));
+    const appStore = (process.env.APP_STORE_URL || '').trim();
+    const hint = !iphone
+      ? 'The code is filled in for you when you open the app from this page. If it is not, type it in when you sign up.'
+      : appStore
+        ? 'If you already have the app, "Open Tunnel Express" fills the code in for you. If you are installing it now, type the code in when you sign up.'
+        : 'Tunnel Express for iPhone is coming to the App Store. Keep this code and type it in when you sign up.';
+    const buttons = !iphone
+      ? `<a class="btn main" href="${esc(open)}">Open Tunnel Express</a>
+  <a class="btn other" href="${esc(play)}">Get the app on Google Play</a>`
+      : appStore
+        ? `<a class="btn main" href="tunnel-express://r/${encodeURIComponent(shown)}">Open Tunnel Express</a>
+  <a class="btn other" href="${esc(appStore)}">Get the app on the App Store</a>`
+        : '';
+
     res.set('Cache-Control', 'no-store');
+    res.set('Vary', 'User-Agent');
     res.type('html').send(`<!doctype html>
 <html lang="en">
 <head>
@@ -96,9 +115,8 @@ referralPage.get(
   <h1>${who} Tunnel Express</h1>
   <p>Fast, reliable deliveries across Lagos. Join with this code: when you complete your first delivery, you both earn ${bonus}.</p>
   <div class="code">${esc(shown)}</div>
-  <p class="hint">The code is filled in for you when you open the app from this page. If it is not, type it in when you sign up.</p>
-  <a class="btn main" href="${esc(open)}">Open Tunnel Express</a>
-  <a class="btn other" href="${esc(play)}">Get the app on Google Play</a>
+  <p class="hint">${hint}</p>
+  ${buttons}
 </main>
 </body>
 </html>`);
