@@ -1,9 +1,10 @@
 import { Prisma } from '@prisma/client';
 import prisma from './prisma';
+import { checkPricing, defaultPricing, readPricing, type Pricing } from './pricing';
 
 /**
  * Settings the team changes from the admin console, with no deploy and no app release: the support
- * phone line, who must have a verified NIN, and which promotions are running.
+ * phone line, who must have a verified NIN, what a delivery costs, and which promotions are running.
  *
  * One row per setting in `app_settings`. A setting that has never been saved reads as its default
  * below, so a fresh database (and a moment when the table is not there yet) behaves sensibly.
@@ -31,6 +32,8 @@ export type Settings = {
   };
   /** Per promotion (lib/promotions.ts): on or off, and any numbers the team has changed. */
   promotions: Record<string, { enabled?: boolean } & Record<string, unknown>>;
+  /** What each vehicle costs, and the dearer hours (lib/pricing.ts). */
+  pricing: Pricing;
   /** Where links we hand out point (the referral link). Empty: this server's own address. */
   links: { base: string | null };
 };
@@ -44,6 +47,7 @@ export function defaults(): Settings {
     },
     nin: { riderGate: 'new', customerGate: 'off' },
     promotions: {},
+    pricing: defaultPricing(),
     links: { base: process.env.PUBLIC_LINK_BASE || null },
   };
 }
@@ -63,6 +67,7 @@ function merge(base: Settings, rows: { key: string; value: Prisma.JsonValue }[])
   const s = out as unknown as Settings;
   if (!GATES.includes(s.nin.riderGate)) s.nin.riderGate = 'new';
   if (!GATES.includes(s.nin.customerGate)) s.nin.customerGate = 'off';
+  s.pricing = readPricing(s.pricing);
   return s;
 }
 
@@ -137,6 +142,13 @@ export async function saveSettings(patch: unknown): Promise<Settings> {
       value[id] = clean;
     }
     writes.push({ key: 'promotions', value });
+  }
+
+  if (isObject(patch.pricing)) {
+    // Saved whole, so an order is never priced on a mix of old and half-saved numbers.
+    cached = null;
+    const value = checkPricing(patch.pricing, (await getSettings()).pricing);
+    writes.push({ key: 'pricing', value });
   }
 
   if (isObject(patch.links)) {

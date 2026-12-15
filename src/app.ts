@@ -25,6 +25,7 @@ import ratingRoutes from './routes/ratings';
 import bankRoutes from './routes/banks';
 import geocodeRoutes from './routes/geocode';
 import { referralPage, reports } from './routes/public';
+import { roadDistanceState } from './lib/roadDistance';
 import { verifyEmailTransport, sendEmail, lastEmailFailure } from './lib/email';
 
 const app = express();
@@ -108,6 +109,8 @@ app.get('/api/health', (_req, res) => {
     // Which of the new payment features are open (no secrets: the app shows the same to everyone).
     wallet: config.customerWallet.enabled,
     payRider: config.payRider.enabled,
+    // Prices use the distance by road: 'on', or 'off'/'failing' when it is being estimated.
+    roadDistance: roadDistanceState(),
     timestamp: new Date().toISOString(),
   });
 });

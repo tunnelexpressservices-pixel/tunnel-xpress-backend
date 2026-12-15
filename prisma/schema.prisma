@@ -36,8 +36,10 @@ enum DeliveryStatus {
 
 enum RiderType {
   BIKE
+  TRICYCLE
   CAR
   VAN
+  TRUCK
 }
 
 enum PaymentStatus {

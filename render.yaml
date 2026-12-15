@@ -44,7 +44,7 @@ services:
       - key: SMTP_FROM
         sync: false
       # Termii — add values once the sender ID is approved
-      - key: MAPBOX_TOKEN # address search (the app's public pk.* token)
+      - key: MAPBOX_TOKEN # address search and road distances (the app's public pk.* token)
         sync: false
       - key: TERMII_API_KEY
         sync: false
@@ -62,12 +62,6 @@ services:
         value: "*"
       - key: CLOUDINARY_FOLDER
         value: "tunnel-express"
-      - key: BASE_FEE_NGN
-        value: "500"
-      - key: PER_KM_FEE_NGN
-        value: "100"
-      - key: SURGE_MULTIPLIER
-        value: "1.0"
       - key: SMTP_HOST
         value: "smtp.gmail.com"
       - key: SMTP_PORT

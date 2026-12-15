@@ -12,6 +12,8 @@ import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib
 import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
 import { DEFAULT_REJECTION, openNin } from '../lib/identity';
 import { getSettings, saveSettings } from '../lib/settings';
+import { PRICING_LIMITS } from '../lib/pricing';
+import { roadsAnswer } from '../lib/roadDistance';
 import { awardTopRider, describePromotions, isPromoId } from '../lib/promotions';
 import { reverseSenderCharge, senderChargeCases } from '../lib/whoPays';
 
@@ -880,6 +882,30 @@ router.put(
       throw new AppError((err as Error).message, 400);
     }
     res.json({ success: true, data: { support: saved.support, nin: saved.nin, links: saved.links } });
+  })
+);
+
+// ─── PRICES (per vehicle, and the dearer hours) ─────────
+// `byRoad`: whether distances are really being measured by road at the moment, not estimated.
+router.get(
+  '/pricing',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const [{ pricing }, byRoad] = await Promise.all([getSettings(), roadsAnswer()]);
+    res.json({ success: true, data: { pricing, limits: PRICING_LIMITS, byRoad } });
+  })
+);
+
+router.put(
+  '/pricing',
+  asyncHandler(async (req: Request, res: Response) => {
+    let saved;
+    try {
+      saved = await saveSettings({ pricing: req.body });
+    } catch (err) {
+      throw new AppError((err as Error).message, 400);
+    }
+    console.log(`[pricing] changed by admin ${req.user!.userId}: ${JSON.stringify(saved.pricing)}`);
+    res.json({ success: true, data: { pricing: saved.pricing } });
   })
 );
 

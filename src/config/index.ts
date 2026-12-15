@@ -112,12 +112,6 @@ export const config = {
     },
   },
 
-  pricing: {
-    baseFee: parseFloat(process.env.BASE_FEE_NGN || '500'),
-    perKmFee: parseFloat(process.env.PER_KM_FEE_NGN || '100'),
-    surgeMultiplier: parseFloat(process.env.SURGE_MULTIPLIER || '1.0'),
-  },
-
   cors: {
     origin: process.env.FRONTEND_URL || 'http://localhost:8081',
   },

@@ -6,7 +6,8 @@ import { authenticate } from '../middleware/auth';
 import { validate, validateQuery } from '../middleware/validate';
 import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema, pricingIssueSchema } from '../schemas';
 import { generateOrderTag, generateCode } from '../lib/generators';
-import { calculateDeliveryFee, estimateDeliveryTime, haversineDistance } from '../lib/pricing';
+import { haversineDistance } from '../lib/pricing';
+import { makeQuote, quoteForOrder } from '../lib/quote';
 import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders, isUserInRoom, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 import { AFTER_RIDER, BEFORE_RIDER, MAX_OPEN_UNPAID, UNPAID, isAwaitingPayment, isUnpaid, payFacts } from '../lib/orderPayment';
 import { config } from '../config';
@@ -32,7 +33,7 @@ router.use(authenticate);
 // Nigeria and a sane distance apart before a fee is quoted or an order made.
 const MAX_DELIVERY_KM = parseFloat(process.env.MAX_DELIVERY_KM || '150');
 const inNigeria = (lat: number, lng: number) => lat >= 4 && lat <= 14 && lng >= 2.5 && lng <= 15;
-function tripDistanceKm(pickupLat: number, pickupLng: number, dropoffLat: number, dropoffLng: number): number {
+function checkTrip(pickupLat: number, pickupLng: number, dropoffLat: number, dropoffLng: number): void {
   if (!inNigeria(pickupLat, pickupLng) || !inNigeria(dropoffLat, dropoffLng)) {
     throw new AppError("We couldn't place one of the addresses on the map. Please pick it again.", 400);
   }
@@ -40,7 +41,6 @@ function tripDistanceKm(pickupLat: number, pickupLng: number, dropoffLat: number
   if (km > MAX_DELIVERY_KM) {
     throw new AppError(`That trip is about ${Math.round(km)} km. We can only deliver up to ${MAX_DELIVERY_KM} km for now — please check both addresses.`, 400);
   }
-  return km;
 }
 
 // ─── CALCULATE DELIVERY FEE ─────────────────────────────
@@ -51,12 +51,15 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const { pickupLat, pickupLng, dropoffLat, dropoffLng, riderType, payTiming } = req.body;
 
-    const distanceKm = tripDistanceKm(pickupLat, pickupLng, dropoffLat, dropoffLng);
-
-    // Apply rider type multiplier
-    const riderMultiplier = riderType === 'VAN' ? 1.8 : riderType === 'CAR' ? 1.4 : 1.0;
-    const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
-    const estimatedMinutes = estimateDeliveryTime(distanceKm);
+    checkTrip(pickupLat, pickupLng, dropoffLat, dropoffLng);
+    // By road, for this vehicle, at this hour (lib/pricing.ts). An order made in the next 15 minutes
+    // is charged this price (lib/quote.ts).
+    const fee = await makeQuote({
+      customerId: req.user!.userId,
+      pickup: { lat: pickupLat, lng: pickupLng },
+      dropoff: { lat: dropoffLat, lng: dropoffLng },
+      vehicle: riderType,
+    });
 
     // A promotion that would lower this customer's price, if one is running (lib/promotions.ts).
     // `totalFee` stays the full fee; `promo.total` is what the customer would pay.
@@ -65,8 +68,6 @@ router.post(
     res.json({
       success: true,
       data: {
-        distanceKm: Math.round(distanceKm * 10) / 10,
-        estimatedMinutes,
         ...fee,
         promo: cut ? { ...cut, total: fee.totalFee - cut.discount } : null,
         // When this customer will be asked to pay, so the app can say so before the order is made.
@@ -105,12 +106,18 @@ router.post(
     // not cover it, clears that before booking again (lib/whoPays.ts).
     await assertNoDebt(customerId);
 
-    // Calculate distance & fee
-    const distanceKm = tripDistanceKm(data.pickupLat, data.pickupLng, data.dropoffLat, data.dropoffLng);
-
-    const riderMultiplier = data.riderType === 'VAN' ? 1.8 : data.riderType === 'CAR' ? 1.4 : 1.0;
-    const fee = calculateDeliveryFee(distanceKm, riderMultiplier);
-    const estimatedMinutes = estimateDeliveryTime(distanceKm);
+    // The price this customer was just shown, or a new one if that was a while ago (lib/quote.ts).
+    checkTrip(data.pickupLat, data.pickupLng, data.dropoffLat, data.dropoffLng);
+    const fee = await quoteForOrder({
+      customerId,
+      pickup: { lat: data.pickupLat, lng: data.pickupLng },
+      dropoff: { lat: data.dropoffLat, lng: data.dropoffLng },
+      vehicle: data.riderType,
+    });
+    // Nobody is charged more than the price on their screen: the app asks for the new one and shows it.
+    if (data.quotedFee !== undefined && fee.totalFee > data.quotedFee) {
+      throw new AppError('The price has changed since you opened this page. Please check the new price, then confirm again.', 409);
+    }
 
     // "Pay after delivery": the customer pays the rider directly, by cash or transfer, and nothing
     // in the app (lib/riderWallet.ts). Such an order costs nothing to make and calls riders at once,
@@ -206,14 +213,14 @@ router.post(
         packageImageUrl: data.packageImageUrl,
         riderType: data.riderType,
         specialInstructions: data.specialInstructions,
-        distanceKm: Math.round(distanceKm * 10) / 10,
+        distanceKm: fee.distanceKm,
         baseFee: fee.baseFee,
         perKmFee: fee.perKmFee,
         surgeMultiplier: fee.surgeMultiplier,
         totalFee: fee.totalFee - discountAmount,
         couponId,
         discountAmount,
-        estimatedMinutes,
+        estimatedMinutes: fee.estimatedMinutes,
         pickupCode: generateCode(),
         dropoffCode: generateCode(),
         // The mark of a rider-first order: its payment record exists from the start, still to be paid.

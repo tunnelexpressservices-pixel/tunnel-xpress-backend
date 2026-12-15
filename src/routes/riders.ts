@@ -18,6 +18,7 @@ import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { payBase, riderShareFor, riderShareOf } from '../lib/commission';
 import { commissionWaivedAt, rewardRiderForDelivery } from '../lib/promotions';
 import { ninFacts, requireNin } from '../lib/ninGate';
+import { isVehicle, type Vehicle } from '../lib/pricing';
 import { REPORT_LINK_MINUTES, paidHistory, reportToken } from '../lib/earningsReport';
 import { serverBase } from './public';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace, kmBetween } from '../lib/riderPosition';
@@ -657,9 +658,9 @@ router.patch(
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
 
-    const data: { vehicleType?: 'BIKE' | 'CAR' | 'VAN'; plateNumber?: string; vehicleColor?: string } = {};
+    const data: { vehicleType?: Vehicle; plateNumber?: string; vehicleColor?: string } = {};
     const vt = req.body?.vehicleType;
-    if (vt === 'BIKE' || vt === 'CAR' || vt === 'VAN') data.vehicleType = vt;
+    if (isVehicle(vt)) data.vehicleType = vt;
     if (typeof req.body?.plateNumber === 'string') data.plateNumber = req.body.plateNumber.trim().toUpperCase();
     if (typeof req.body?.vehicleColor === 'string') data.vehicleColor = req.body.vehicleColor.trim();
 

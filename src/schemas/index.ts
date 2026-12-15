@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { VEHICLES } from '../lib/pricing';
 
 // ─── AUTH ───────────────────────────────────────────────
 
@@ -115,12 +116,15 @@ export const createDeliverySchema = z.object({
   packageName: z.string().min(1, 'Package name is required'),
   packageDescription: z.string().optional(),
   packageImageUrl: z.string().optional(),
-  riderType: z.enum(['BIKE', 'CAR', 'VAN']).default('BIKE'),
+  riderType: z.enum(VEHICLES).default('BIKE'),
   specialInstructions: z.string().optional(),
   // "Fragile" ticked on the package step: the rider is warned to handle it with care.
   isFragile: z.boolean().optional(),
 
   couponCode: z.string().optional(),
+  // The delivery fee on the customer's screen when they confirmed (before any promotion). If the
+  // order would now cost more, it is refused and the app shows the new price. Older apps do not send it.
+  quotedFee: z.number().nonnegative().optional(),
 
   // Sent by app 1.1.16 and later: "look for a rider first, I pay once one has accepted".
   // The server decides (PAY_AFTER_RIDER); the order it returns says which way it went.
@@ -231,7 +235,7 @@ export const calculateFeeSchema = z.object({
   pickupLng: z.number(),
   dropoffLat: z.number(),
   dropoffLng: z.number(),
-  riderType: z.enum(['BIKE', 'CAR', 'VAN']).default('BIKE'),
+  riderType: z.enum(VEHICLES).default('BIKE'),
   // Sent when the customer has chosen to pay the rider by hand: promotions that lower the price
   // only apply to orders paid in the app, so the quote leaves them out.
   payTiming: z.enum(['AFTER_DELIVERY', 'BEFORE_DELIVERY']).optional(),

@@ -9,6 +9,7 @@ import { startWithdrawalChecks } from './lib/withdrawals';
 import { startOrderPaymentChecks } from './lib/orderPayment';
 import { onSchemaRepaired } from './lib/schemaGuard';
 import { notifyAdmins } from './socket';
+import { roadsAnswer } from './lib/roadDistance';
 
 const server = http.createServer(app);
 
@@ -52,6 +53,8 @@ async function main() {
     // Riders waiting for a customer's payment are let go after the time allowed, and unpaid orders
     // nobody took are closed.
     startOrderPaymentChecks();
+    // Can prices use the distance by road? Said on the health page, and in the admin console.
+    void roadsAnswer().then((ok) => { if (!ok) console.warn('[pricing] road distances are not available: the straight line times 1.4 is used'); });
 
     server.listen(config.port, () => {
       console.log(`✓ Server running on port ${config.port}`);
