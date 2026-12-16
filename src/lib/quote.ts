@@ -1,4 +1,5 @@
-import { estimateDeliveryTime, priceOf, type Price, type Vehicle } from './pricing';
+import { AppError } from './errors';
+import { estimateDeliveryTime, priceOf, tooHeavy, type Price, type Vehicle } from './pricing';
 import { roadTrip, type Point } from './roadDistance';
 import { getSettings } from './settings';
 
@@ -12,20 +13,24 @@ import { getSettings } from './settings';
  */
 
 export type Quote = Price & { distanceKm: number; distanceFrom: 'road' | 'estimate'; estimatedMinutes: number };
-type Ask = { customerId: string; pickup: Point; dropoff: Point; vehicle: Vehicle };
+/** `weightKg` is missing when the customer's app is one that does not ask for it. */
+type Ask = { customerId: string; pickup: Point; dropoff: Point; vehicle: Vehicle; weightKg?: number };
 
 const HOLD_MS = 15 * 60 * 1000;
 const shown = new Map<string, { at: number; quote: Quote }>();
-const keyOf = ({ customerId, pickup, dropoff, vehicle }: Ask) =>
-  [customerId, vehicle, pickup.lat, pickup.lng, dropoff.lat, dropoff.lng].join('|');
+const keyOf = ({ customerId, pickup, dropoff, vehicle, weightKg }: Ask) =>
+  [customerId, vehicle, weightKg ?? '', pickup.lat, pickup.lng, dropoff.lat, dropoff.lng].join('|');
 
-/** Price a trip now and remember it as the price this customer was shown. */
+/** Price a trip now and remember it as the price this customer was shown. Refuses a package the vehicle cannot carry. */
 export async function makeQuote(ask: Ask): Promise<Quote> {
-  const [trip, { pricing }] = await Promise.all([roadTrip(ask.pickup, ask.dropoff), getSettings()]);
+  const { pricing } = await getSettings();
+  const heavy = tooHeavy(pricing, ask.vehicle, ask.weightKg);
+  if (heavy) throw new AppError(heavy, 400);
+  const trip = await roadTrip(ask.pickup, ask.dropoff);
   // Priced on the distance as it is shown, so the sum can be checked by hand.
   const distanceKm = Math.round(trip.km * 10) / 10;
   const quote: Quote = {
-    ...priceOf(pricing, ask.vehicle, distanceKm, new Date()),
+    ...priceOf(pricing, ask.vehicle, distanceKm, new Date(), ask.weightKg),
     distanceKm,
     distanceFrom: trip.from,
     estimatedMinutes: estimateDeliveryTime(distanceKm, trip.driveMinutes),

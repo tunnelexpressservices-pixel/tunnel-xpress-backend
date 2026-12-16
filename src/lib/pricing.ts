@@ -2,7 +2,10 @@
  * What a delivery costs.
  *
  *   price = the vehicle's starting price + its price per km, and never less than its minimum,
+ *           + a price for every kg above the weight that vehicle takes at no extra cost,
  *           then dearer by a percentage at rush hour or at night, rounded to the nearest ₦50.
+ *
+ * Each vehicle also has a most it can carry: an order heavier than that is refused (tooHeavy).
  *
  * The distance is the distance by road (lib/roadDistance.ts), not a straight line. The numbers are
  * settings the team changes in the admin console (Prices); the ones here are what they start as,
@@ -25,7 +28,17 @@ export const VEHICLE_NAMES: Record<Vehicle, string> = {
   TRUCK: 'Truck (Movers)',
 };
 
-export type VehiclePrice = { base: number; perKm: number; min: number };
+export type VehiclePrice = {
+  base: number;
+  perKm: number;
+  min: number;
+  /** The most it can carry. */
+  maxKg: number;
+  /** Carried at no extra cost. */
+  freeKg: number;
+  /** For each kg above that. */
+  perKg: number;
+};
 /** A stretch of the day, "HH:MM" to "HH:MM"; it may run past midnight (21:00 to 06:00). */
 export type Window = { start: string; end: string };
 
@@ -37,13 +50,16 @@ export type Pricing = {
   night: { on: boolean; percent: number; hours: Window };
 };
 
+// The weights are what each one carries safely with its driver, below what the makers allow: a delivery
+// box on a motorcycle takes 25 kg, a passenger tricycle about 200, a Korope about 350, a bus 1,000 to
+// 1,200, and a movers' truck 3 to 5 tonnes.
 export const defaultPricing = (): Pricing => ({
   vehicles: {
-    BIKE: { base: 1000, perKm: 140, min: 1500 },
-    TRICYCLE: { base: 1200, perKm: 180, min: 2000 },
-    CAR: { base: 1500, perKm: 250, min: 2500 },
-    VAN: { base: 7000, perKm: 600, min: 10000 },
-    TRUCK: { base: 20000, perKm: 1000, min: 25000 },
+    BIKE: { base: 1000, perKm: 140, min: 1500, maxKg: 25, freeKg: 5, perKg: 30 },
+    TRICYCLE: { base: 1200, perKm: 180, min: 2000, maxKg: 200, freeKg: 50, perKg: 20 },
+    CAR: { base: 1500, perKm: 250, min: 2500, maxKg: 300, freeKg: 50, perKg: 20 },
+    VAN: { base: 7000, perKm: 600, min: 10000, maxKg: 1000, freeKg: 300, perKg: 10 },
+    TRUCK: { base: 20000, perKm: 1000, min: 25000, maxKg: 3000, freeKg: 1000, perKg: 5 },
   },
   rush: { on: true, percent: 15, morning: { start: '06:30', end: '10:00' }, evening: { start: '16:00', end: '20:00' } },
   night: { on: true, percent: 25, hours: { start: '21:00', end: '06:00' } },
@@ -55,6 +71,9 @@ export const PRICING_LIMITS = {
   perKm: [0, 50_000],
   // Never zero: a typing slip must not make deliveries free.
   min: [100, 1_000_000],
+  maxKg: [1, 50_000],
+  freeKg: [0, 50_000],
+  perKg: [0, 10_000],
   percent: [0, 200],
 } as const;
 
@@ -72,7 +91,9 @@ export type Price = {
   perKmFee: number;
   /** 1 at ordinary hours, 1.15 when 15% dearer. */
   surgeMultiplier: number;
-  /** What the same trip costs at ordinary hours. */
+  /** The part of `normalFee` that is for the weight (0 for a light package). */
+  weightFee: number;
+  /** What the same trip with the same package costs at ordinary hours. */
   normalFee: number;
   /** What the hour adds (0 at ordinary hours). */
   extraFee: number;
@@ -107,21 +128,40 @@ export function timeRateAt(pricing: Pricing, when: Date): TimeRate | null {
 // To the kobo first, so that 1724.9999999 (how a computer holds 1725) rounds as 1725 does.
 const toFifty = (n: number) => Math.round(Math.round(n * 100) / 100 / 50) * 50;
 
-export function priceOf(pricing: Pricing, vehicle: Vehicle, distanceKm: number, when: Date): Price {
-  const { base, perKm, min } = pricing.vehicles[vehicle];
-  const plain = Math.max(min, base + distanceKm * perKm);
+/** `weightKg`: what the customer said the package weighs. Older apps do not ask, and pay nothing for it. */
+export function priceOf(pricing: Pricing, vehicle: Vehicle, distanceKm: number, when: Date, weightKg?: number | null): Price {
+  const { base, perKm, min, freeKg, perKg } = pricing.vehicles[vehicle];
+  const trip = Math.max(min, base + distanceKm * perKm);
+  const load = Math.max(0, (weightKg ?? 0) - freeKg) * perKg;
   const timeRate = timeRateAt(pricing, when);
-  const normalFee = toFifty(plain);
-  const totalFee = timeRate ? toFifty((plain * (100 + timeRate.percent)) / 100) : normalFee;
+  const weightFee = toFifty(load);
+  // The two parts are rounded one by one, so the lines on the customer's price page add up.
+  const normalFee = toFifty(trip) + weightFee;
+  const totalFee = timeRate ? Math.max(normalFee, toFifty(((trip + load) * (100 + timeRate.percent)) / 100)) : normalFee;
   return {
     baseFee: base,
     perKmFee: perKm,
     surgeMultiplier: timeRate ? (100 + timeRate.percent) / 100 : 1,
+    weightFee,
     normalFee,
     extraFee: totalFee - normalFee,
     timeRate,
     totalFee,
   };
+}
+
+const kg = (n: number) => `${n.toLocaleString('en-NG')} kg`;
+
+/** Why this vehicle cannot take this package, in words for the customer. Null when it can. */
+export function tooHeavy(pricing: Pricing, vehicle: Vehicle, weightKg?: number | null): string | null {
+  const most = pricing.vehicles[vehicle].maxKg;
+  if (!weightKg || weightKg <= most) return null;
+  const able = VEHICLES.find((v) => weightKg <= pricing.vehicles[v].maxKg);
+  if (!able) {
+    const biggest = Math.max(...VEHICLES.map((v) => pricing.vehicles[v].maxKg));
+    return `We can carry up to ${kg(biggest)} in one delivery. Please send this as two or more smaller deliveries.`;
+  }
+  return `${VEHICLE_NAMES[vehicle]} can only carry up to ${kg(most)}. For ${kg(weightKg)}, please choose ${VEHICLE_NAMES[able]}.`;
 }
 
 // ─── The numbers as saved and as typed ──────────────────
@@ -165,6 +205,9 @@ function overlay(current: Pricing, given: unknown, bad: (why: string) => void): 
       number(row, 'base', `${VEHICLE_NAMES[v]}: the starting price`, out.vehicles[v]);
       number(row, 'perKm', `${VEHICLE_NAMES[v]}: the price per km`, out.vehicles[v]);
       number(row, 'min', `${VEHICLE_NAMES[v]}: the lowest price`, out.vehicles[v]);
+      number(row, 'maxKg', `${VEHICLE_NAMES[v]}: the most it can carry`, out.vehicles[v]);
+      number(row, 'freeKg', `${VEHICLE_NAMES[v]}: the weight included in the price`, out.vehicles[v]);
+      number(row, 'perKg', `${VEHICLE_NAMES[v]}: the price per extra kg`, out.vehicles[v]);
     }
   }
   if (isObject(given.rush)) {

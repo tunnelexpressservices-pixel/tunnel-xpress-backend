@@ -6,7 +6,8 @@ import { authenticate } from '../middleware/auth';
 import { validate, validateQuery } from '../middleware/validate';
 import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema, pricingIssueSchema } from '../schemas';
 import { generateOrderTag, generateCode } from '../lib/generators';
-import { haversineDistance } from '../lib/pricing';
+import { VEHICLES, VEHICLE_NAMES, haversineDistance } from '../lib/pricing';
+import { getSettings } from '../lib/settings';
 import { makeQuote, quoteForOrder } from '../lib/quote';
 import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders, isUserInRoom, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 import { AFTER_RIDER, BEFORE_RIDER, MAX_OPEN_UNPAID, UNPAID, isAwaitingPayment, isUnpaid, payFacts } from '../lib/orderPayment';
@@ -49,16 +50,17 @@ router.post(
   '/calculate-fee',
   validate(calculateFeeSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    const { pickupLat, pickupLng, dropoffLat, dropoffLng, riderType, payTiming } = req.body;
+    const { pickupLat, pickupLng, dropoffLat, dropoffLng, riderType, weightKg, payTiming } = req.body;
 
     checkTrip(pickupLat, pickupLng, dropoffLat, dropoffLng);
-    // By road, for this vehicle, at this hour (lib/pricing.ts). An order made in the next 15 minutes
+    // By road, for this vehicle and weight, at this hour (lib/pricing.ts). An order made in the next 15 minutes
     // is charged this price (lib/quote.ts).
     const fee = await makeQuote({
       customerId: req.user!.userId,
       pickup: { lat: pickupLat, lng: pickupLng },
       dropoff: { lat: dropoffLat, lng: dropoffLng },
       vehicle: riderType,
+      weightKg,
     });
 
     // A promotion that would lower this customer's price, if one is running (lib/promotions.ts).
@@ -75,6 +77,20 @@ router.post(
         payWindowMinutes: config.payAfterRider.windowMinutes,
         findRiderMinutes: config.payAfterRider.findRiderMinutes,
       },
+    });
+  })
+);
+
+// ─── WHAT EACH VEHICLE CARRIES ──────────────────────────
+// For the package step: a vehicle that cannot take the weight is shown as such before it is chosen.
+
+router.get(
+  '/vehicles',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const { pricing } = await getSettings();
+    res.json({
+      success: true,
+      data: VEHICLES.map((type) => ({ type, name: VEHICLE_NAMES[type], maxKg: pricing.vehicles[type].maxKg })),
     });
   })
 );
@@ -113,6 +129,7 @@ router.post(
       pickup: { lat: data.pickupLat, lng: data.pickupLng },
       dropoff: { lat: data.dropoffLat, lng: data.dropoffLng },
       vehicle: data.riderType,
+      weightKg: data.weightKg,
     });
     // Nobody is charged more than the price on their screen: the app asks for the new one and shows it.
     if (data.quotedFee !== undefined && fee.totalFee > data.quotedFee) {
@@ -212,6 +229,7 @@ router.post(
         packageDescription: data.packageDescription,
         packageImageUrl: data.packageImageUrl,
         riderType: data.riderType,
+        weightKg: data.weightKg,
         specialInstructions: data.specialInstructions,
         distanceKm: fee.distanceKm,
         baseFee: fee.baseFee,
@@ -278,7 +296,7 @@ router.post(
       // Pay after delivery: the customer pays that rider when the package arrives.
       emitToRiders('rider:newDelivery', {
         id: delivery.id, orderTag: delivery.orderTag, pickupAddress: delivery.pickupAddress, dropoffAddress: delivery.dropoffAddress,
-        totalFee: delivery.totalFee, distanceKm: delivery.distanceKm, packageName: delivery.packageName, riderType: delivery.riderType,
+        totalFee: delivery.totalFee, distanceKm: delivery.distanceKm, packageName: delivery.packageName, riderType: delivery.riderType, weightKg: delivery.weightKg,
       });
       notifyRidersOfNewDelivery(delivery.id).catch(() => {});
     }
@@ -477,7 +495,7 @@ router.post(
     const delivery = await prisma.delivery.findFirst({
       where: { id: String(req.params.id), customerId: userId },
       select: {
-        id: true, orderTag: true, totalFee: true, status: true, riderId: true,
+        id: true, orderTag: true, totalFee: true, status: true, riderId: true, weightKg: true,
         rider: { select: { user: { select: { firstName: true, lastName: true } } } },
       },
     });
@@ -491,6 +509,8 @@ router.post(
     const content =
       `${reason.title}. ${reason.words}\n` +
       `Order ${delivery.orderTag}, confirmed delivery fee ${fee}, rider: ${riderName}.` +
+      // A common reason for being asked for more, so support can see what was declared.
+      (delivery.weightKg ? ` Weight given: up to ${delivery.weightKg.toLocaleString('en-NG')} kg.` : '') +
       (comment ? `\nMy comment: ${comment}` : '');
     const subject = `Pricing issue: ${delivery.orderTag}`;
 

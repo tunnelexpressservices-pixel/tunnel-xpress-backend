@@ -136,6 +136,7 @@ router.get(
           dropoff: d.dropoffAddress,
           distanceKm: d.distanceKm,
           vehicle: VEHICLE_NAMES[d.riderType],
+          weightKg: d.weightKg,
           requestedAt: d.createdAt,
           priority: d.createdAt < tenMinAgo ? 'Urgent' : 'Waiting',
           // false: the customer pays once a rider has accepted (nothing has been charged yet)

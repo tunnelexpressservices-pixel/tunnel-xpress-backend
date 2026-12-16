@@ -285,7 +285,7 @@ export async function settlePaid(deliveryId: string): Promise<Settled> {
   if (released.count) {
     const finding = await prisma.delivery.findUnique({
       where: { id: deliveryId },
-      select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true },
+      select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true, weightKg: true },
     });
     emitDeliveryStatus(deliveryId, 'FINDING_RIDER');
     emitToRiders('rider:newDelivery', finding);

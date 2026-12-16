@@ -71,6 +71,8 @@ const ORDER_SELECT = {
   distanceKm: true,
   estimatedMinutes: true,
   riderType: true,
+  // What the customer said the package weighs, at most; null from an app that does not ask.
+  weightKg: true,
   specialInstructions: true,
   // The customer ticked "Fragile": the app shows the rider a warning bar.
   isFragile: true,

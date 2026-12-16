@@ -281,7 +281,7 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
     await emitNotification(r.userId, {
       type: 'ORDER',
       title: 'New delivery available',
-      body: `Pickup at ${delivery.pickupAddress}. Estimated earning: ₦${earning}.${direct ? ` ${payer === RECIPIENT ? 'The recipient pays you' : payer === SENDER ? 'The sender pays you' : 'The customer pays you'} ₦${fee}${payer === RECIPIENT ? ' at drop-off' : ''}.` : ''}${delivery.isFragile ? ' Fragile: handle with care.' : ''}`,
+      body: `Pickup at ${delivery.pickupAddress}. Estimated earning: ₦${earning}.${direct ? ` ${payer === RECIPIENT ? 'The recipient pays you' : payer === SENDER ? 'The sender pays you' : 'The customer pays you'} ₦${fee}${payer === RECIPIENT ? ' at drop-off' : ''}.` : ''}${delivery.weightKg ? ` Weight: up to ${delivery.weightKg.toLocaleString('en-NG')} kg.` : ''}${delivery.isFragile ? ' Fragile: handle with care.' : ''}`,
       data: {
         deliveryId: delivery.id,
         request: true,

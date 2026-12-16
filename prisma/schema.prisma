@@ -395,6 +395,9 @@ model Delivery {
   packageDescription String?
   packageImageUrl    String?
   riderType       RiderType      @default(BIKE)
+  // What the customer said it weighs, at most. Part of the price (lib/pricing.ts). Null on orders
+  // from an app that did not ask.
+  weightKg        Int?
   specialInstructions String?
   // Ticked by the customer on the package step: the rider is warned to handle it with care.
   isFragile       Boolean        @default(false)

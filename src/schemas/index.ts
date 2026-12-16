@@ -96,6 +96,8 @@ export const updateSettingsSchema = z.object({
 
 // ─── DELIVERY ───────────────────────────────────────────
 
+const weightKgSchema = z.number().int().min(1).max(1_000_000).optional();
+
 export const createDeliverySchema = z.object({
   pickupAddress: z.string().min(1, 'Pickup address is required'),
   pickupLat: z.number(),
@@ -117,6 +119,9 @@ export const createDeliverySchema = z.object({
   packageDescription: z.string().optional(),
   packageImageUrl: z.string().optional(),
   riderType: z.enum(VEHICLES).default('BIKE'),
+  // What the customer says the package weighs, at most. Part of the price, and a vehicle that cannot
+  // carry it is refused (lib/pricing.ts). Older apps do not ask.
+  weightKg: weightKgSchema,
   specialInstructions: z.string().optional(),
   // "Fragile" ticked on the package step: the rider is warned to handle it with care.
   isFragile: z.boolean().optional(),
@@ -236,6 +241,7 @@ export const calculateFeeSchema = z.object({
   dropoffLat: z.number(),
   dropoffLng: z.number(),
   riderType: z.enum(VEHICLES).default('BIKE'),
+  weightKg: weightKgSchema,
   // Sent when the customer has chosen to pay the rider by hand: promotions that lower the price
   // only apply to orders paid in the app, so the quote leaves them out.
   payTiming: z.enum(['AFTER_DELIVERY', 'BEFORE_DELIVERY']).optional(),
