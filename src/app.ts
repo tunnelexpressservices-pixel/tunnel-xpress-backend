@@ -111,6 +111,8 @@ app.get('/api/health', (_req, res) => {
     payRider: config.payRider.enabled,
     // Prices use the distance by road: 'on', or 'off'/'failing' when it is being estimated.
     roadDistance: roadDistanceState(),
+    // Which commit is running (Render sets this), so a deploy can be checked from outside.
+    version: (process.env.RENDER_GIT_COMMIT || 'local').slice(0, 7),
     timestamp: new Date().toISOString(),
   });
 });
