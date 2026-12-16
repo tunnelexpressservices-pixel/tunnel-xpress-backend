@@ -12,7 +12,7 @@ import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib
 import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
 import { DEFAULT_REJECTION, openNin } from '../lib/identity';
 import { getSettings, saveSettings } from '../lib/settings';
-import { PRICING_LIMITS } from '../lib/pricing';
+import { PRICING_LIMITS, VEHICLE_NAMES } from '../lib/pricing';
 import { roadsAnswer } from '../lib/roadDistance';
 import { awardTopRider, describePromotions, isPromoId } from '../lib/promotions';
 import { reverseSenderCharge, senderChargeCases } from '../lib/whoPays';
@@ -135,6 +135,7 @@ router.get(
           pickup: d.pickupAddress,
           dropoff: d.dropoffAddress,
           distanceKm: d.distanceKm,
+          vehicle: VEHICLE_NAMES[d.riderType],
           requestedAt: d.createdAt,
           priority: d.createdAt < tenMinAgo ? 'Urgent' : 'Waiting',
           // false: the customer pays once a rider has accepted (nothing has been charged yet)
@@ -185,6 +186,9 @@ router.get(
       return {
         riderId: r.id,
         name: fullName(r.user),
+        vehicle: VEHICLE_NAMES[r.vehicleType],
+        // Whether that is the vehicle the customer chose. Riders are held to it; an admin is only told.
+        rightVehicle: !delivery || r.vehicleType === delivery.riderType,
         distanceKm,
         positionAt: at ? at.at : null,
         availability: r.availability,
@@ -193,8 +197,9 @@ router.get(
       };
     });
 
-    // Online riders first, then nearest first.
+    // The right vehicle first, then online riders, then nearest first.
     withDistance.sort((a, b) => {
+      if (a.rightVehicle !== b.rightVehicle) return a.rightVehicle ? -1 : 1;
       const availA = a.availability === 'ONLINE' ? 0 : 1;
       const availB = b.availability === 'ONLINE' ? 0 : 1;
       if (availA !== availB) return availA - availB;

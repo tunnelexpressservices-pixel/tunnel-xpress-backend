@@ -18,7 +18,7 @@ import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { payBase, riderShareFor, riderShareOf } from '../lib/commission';
 import { commissionWaivedAt, rewardRiderForDelivery } from '../lib/promotions';
 import { ninFacts, requireNin } from '../lib/ninGate';
-import { isVehicle, type Vehicle } from '../lib/pricing';
+import { VEHICLE_NAMES, isVehicle, type Vehicle } from '../lib/pricing';
 import { REPORT_LINK_MINUTES, paidHistory, reportToken } from '../lib/earningsReport';
 import { serverBase } from './public';
 import { MIN_GAP_MS, ON_DELIVERY, WORST_ACCURACY_M, isRealPlace, kmBetween } from '../lib/riderPosition';
@@ -141,6 +141,8 @@ router.get(
       where: {
         riderId: null,
         status: { in: ['FINDING_RIDER', 'PAID'] },
+        // Only orders for the vehicle this rider drives: the customer chose it, and paid for it.
+        riderType: profile.vehicleType,
         NOT: { declinedRiderIds: { has: profile.id } },
       },
       orderBy: { createdAt: 'desc' },
@@ -201,6 +203,12 @@ router.post(
     if (!profile.isApproved) throw new AppError(NOT_APPROVED, 403);
     // A verified NIN, where that rule is on (lib/ninGate.ts).
     await requireNin(req, req.user!.userId, 'rider');
+    // The request list only shows orders for the rider's own vehicle; this holds for an order opened
+    // another way (an old notice, or a vehicle changed since). An admin may still assign any rider.
+    const wanted = await prisma.delivery.findUnique({ where: { id: String(req.params.id) }, select: { riderType: true, riderId: true } });
+    if (wanted && !wanted.riderId && wanted.riderType !== profile.vehicleType) {
+      throw new AppError(`This order needs: ${VEHICLE_NAMES[wanted.riderType]}. Your vehicle is set as: ${VEHICLE_NAMES[profile.vehicleType]}. If that is wrong, change it in Account, under Vehicle.`, 403);
+    }
 
     // Shared with the admin's Assign Rider (lib/orderPayment.ts). On an order that is paid for after
     // a rider accepts, the rider now waits for the customer's payment before setting off.
