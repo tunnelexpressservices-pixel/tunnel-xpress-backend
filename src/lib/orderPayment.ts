@@ -31,7 +31,9 @@ import { config } from '../config';
 import { generateCode } from './generators';
 import { sendEmail } from './email';
 import { FAKE_PAYMENTS, verifyPaystackTransaction } from './paystackCharges';
-import { emitDeliveryStatus, emitNotification, emitToRiders, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
+import { emitDeliveryStatus, emitNotification, announceOrder, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
+import { isReviewUser } from './reviewAccounts';
+import { blockBetween } from './blocks';
 import { IS_PAY_RIDER, PAY_RIDER, RECIPIENT, SENDER, isPayRider, payerOf, senderCharged } from './payMarks';
 import { assertCanTake, chargeMissedCommissions, commissionOf } from './riderWallet';
 import { awardTopRider } from './promotions';
@@ -153,6 +155,22 @@ export async function assignRider(
   if (delivery.riderId) throw new AppError(by === 'rider' ? 'This order has already been accepted' : 'This order already has a rider', 409);
   if (!['FINDING_RIDER', 'PAID'].includes(delivery.status)) {
     throw new AppError(by === 'rider' ? 'This order is not available to accept' : 'This order is not awaiting a rider', 400);
+  }
+  // A store reviewer's test order and real orders are kept apart (lib/reviewAccounts.ts).
+  const [testOrder, testRider] = await Promise.all([isReviewUser(delivery.customerId), isReviewUser(rider.userId)]);
+  if (testOrder !== testRider) {
+    throw new AppError(
+      by === 'rider'
+        ? 'This order is not available to accept'
+        : testOrder
+          ? "This is a test order from the app store reviewers' account, so it cannot be given to a real rider."
+          : "This rider is the app store reviewers' test account, so it cannot be given a real order.",
+      400,
+    );
+  }
+  // One of them blocked the other in an earlier delivery's chat (lib/blocks.ts).
+  if ((await blockBetween(delivery.customerId, rider.userId)).blocked) {
+    throw new AppError(by === 'rider' ? 'This order is not available to accept' : 'This customer and this rider have blocked each other. Please choose another rider.', 400);
   }
   // The customer pays the rider for this one: only a rider who has chosen that, and whose wallet
   // covers our commission, may take it.
@@ -285,10 +303,13 @@ export async function settlePaid(deliveryId: string): Promise<Settled> {
   if (released.count) {
     const finding = await prisma.delivery.findUnique({
       where: { id: deliveryId },
-      select: { id: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true, weightKg: true },
+      select: { id: true, customerId: true, orderTag: true, pickupAddress: true, dropoffAddress: true, totalFee: true, distanceKm: true, packageName: true, riderType: true, weightKg: true },
     });
     emitDeliveryStatus(deliveryId, 'FINDING_RIDER');
-    emitToRiders('rider:newDelivery', finding);
+    if (finding) {
+      const { customerId, ...order } = finding;
+      announceOrder(customerId, order).catch(() => {});
+    }
     notifyRidersOfNewDelivery(deliveryId).catch(() => {});
     return 'released';
   }

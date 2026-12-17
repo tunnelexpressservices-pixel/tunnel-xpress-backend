@@ -4,12 +4,12 @@ import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { validate, validateQuery } from '../middleware/validate';
-import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema, pricingIssueSchema } from '../schemas';
+import { createDeliverySchema, rateDeliverySchema, calculateFeeSchema, pricingIssueSchema, reportPersonSchema } from '../schemas';
 import { generateOrderTag, generateCode } from '../lib/generators';
 import { VEHICLES, VEHICLE_NAMES, haversineDistance } from '../lib/pricing';
 import { getSettings } from '../lib/settings';
 import { makeQuote, quoteForOrder } from '../lib/quote';
-import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, emitToRiders, isUserInRoom, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
+import { emitDeliveryMessage, emitDeliveryStatus, emitNotification, announceOrder, isUserInRoom, notifyAdmins, notifyRidersOfNewDelivery } from '../socket';
 import { AFTER_RIDER, BEFORE_RIDER, MAX_OPEN_UNPAID, UNPAID, isAwaitingPayment, isUnpaid, payFacts } from '../lib/orderPayment';
 import { config } from '../config';
 import { submitRating } from '../lib/ratings';
@@ -21,6 +21,8 @@ import { anyPricePromotion, lockCustomer, priceCutFor, type PriceCut } from '../
 import { requireNin } from '../lib/ninGate';
 import { RECIPIENT } from '../lib/payMarks';
 import { assertNoDebt } from '../lib/whoPays';
+import { blockBetween } from '../lib/blocks';
+import { cleanWords } from '../lib/language';
 import { z } from 'zod';
 import { DeliveryStatus, Prisma } from '@prisma/client';
 
@@ -294,10 +296,10 @@ router.post(
     if (riderFirst || payRider || delivery.paidAt) {
       // Riders are called now. Rider-first: the customer pays when one of them has accepted.
       // Pay after delivery: the customer pays that rider when the package arrives.
-      emitToRiders('rider:newDelivery', {
+      announceOrder(customerId, {
         id: delivery.id, orderTag: delivery.orderTag, pickupAddress: delivery.pickupAddress, dropoffAddress: delivery.dropoffAddress,
         totalFee: delivery.totalFee, distanceKm: delivery.distanceKm, packageName: delivery.packageName, riderType: delivery.riderType, weightKg: delivery.weightKg,
-      });
+      }).catch(() => {});
       notifyRidersOfNewDelivery(delivery.id).catch(() => {});
     }
 
@@ -691,7 +693,8 @@ router.get(
       take: 200,
     });
 
-    res.json({ success: true, data: messages });
+    const { blocked, byA } = await blockBetween(req.user!.userId, party.peerUserId);
+    res.json({ success: true, data: messages, chat: { closed: blocked, blockedByMe: byA } });
   })
 );
 
@@ -702,8 +705,11 @@ router.post(
     const party = await chatRoleFor(deliveryId, req.user!.userId);
     if (!party) throw new AppError('You are not part of this delivery', 403);
 
-    const content = (req.body?.content ?? '').toString().trim();
+    const content = cleanWords((req.body?.content ?? '').toString().trim());
     if (!content) throw new AppError('Message cannot be empty', 400);
+    if ((await blockBetween(req.user!.userId, party.peerUserId)).blocked) {
+      throw new AppError('Messages are closed in this chat. If you need help with this order, contact Support.', 403);
+    }
 
     const message = await prisma.deliveryMessage.create({
       data: { deliveryId, senderId: req.user!.userId, senderRole: party.role, content },
@@ -726,6 +732,87 @@ router.post(
     }
 
     res.status(201).json({ success: true, data: message });
+  })
+);
+
+// ─── REPORT OR BLOCK THE OTHER PERSON IN THE CHAT ───────
+// "Report or block" in the delivery chat, for the customer and the rider alike. The report goes to
+// staff as a support conversation, with the other person's last messages, so they can answer in the
+// same place (and suspend the account if it comes to that). Blocking is the reporter's own choice.
+const REPORT_REASONS: Record<string, string> = {
+  ABUSE: 'Insults or abusive messages',
+  THREAT: 'Threats, or I do not feel safe',
+  SCAM: 'Trying to cheat me',
+  OTHER: 'Something else',
+};
+
+router.post(
+  '/:id/report',
+  validate(reportPersonSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
+    const deliveryId = String(req.params.id);
+    const party = await chatRoleFor(deliveryId, userId);
+    if (!party) throw new AppError('You are not part of this delivery', 403);
+    if (!party.peerUserId) throw new AppError('No rider has taken this order yet, so there is nobody to report.', 400);
+
+    const [delivery, peer, theirs] = await Promise.all([
+      prisma.delivery.findUnique({ where: { id: deliveryId }, select: { orderTag: true } }),
+      prisma.user.findUnique({ where: { id: party.peerUserId }, select: { firstName: true, lastName: true } }),
+      prisma.deliveryMessage.findMany({ where: { deliveryId, senderId: party.peerUserId }, orderBy: { createdAt: 'desc' }, take: 5, select: { content: true } }),
+    ]);
+    const who = party.role === 'CUSTOMER' ? 'rider' : 'customer';
+    const name = [peer?.firstName, peer?.lastName].filter(Boolean).join(' ') || `the ${who}`;
+    const reason = REPORT_REASONS[req.body.reason];
+    const comment: string = req.body.comment ?? '';
+    const block = req.body.block === true;
+
+    const content =
+      `I want to report the ${who} on order ${delivery!.orderTag}: ${name}.\nReason: ${reason}.` +
+      (comment ? `\nMy comment: ${comment}` : '') +
+      (theirs.length ? `\nTheir last messages:\n${theirs.reverse().map((m) => `- ${m.content.slice(0, 200)}`).join('\n')}` : '') +
+      (block ? `\nI have blocked this ${who}.` : '');
+    const subject = `Report about a ${who}: ${delivery!.orderTag}`;
+    const open = await prisma.supportChat.findFirst({ where: { userId, subject, status: { not: 'CLOSED' } }, select: { id: true } });
+    const message = { create: { senderId: userId, content, isAgent: false } };
+    const chat = open
+      ? await prisma.supportChat.update({ where: { id: open.id }, data: { updatedAt: new Date(), messages: message }, select: { id: true } })
+      : await prisma.supportChat.create({ data: { userId, subject, messages: message }, select: { id: true } });
+
+    if (block) await blockPeer(userId, party.peerUserId);
+
+    notifyAdmins({
+      type: 'SYSTEM',
+      title: `A ${who} has been reported`,
+      body: `${delivery!.orderTag}: ${reason.toLowerCase()}. About: ${name}.${comment ? ` "${comment.slice(0, 140)}"` : ''}`,
+      data: { chatId: chat.id, deliveryId },
+    }).catch(() => {});
+
+    res.status(201).json({ success: true, data: { chatId: chat.id, blocked: block, message: 'Your report has been sent. Our support team will look into it and reply in Support.' } });
+  })
+);
+
+const blockPeer = (blockerId: string, blockedId: string) =>
+  prisma.userBlock.upsert({ where: { blockerId_blockedId: { blockerId, blockedId } }, update: {}, create: { blockerId, blockedId } });
+
+router.post(
+  '/:id/block',
+  asyncHandler(async (req: Request, res: Response) => {
+    const party = await chatRoleFor(String(req.params.id), req.user!.userId);
+    if (!party?.peerUserId) throw new AppError('You are not part of this delivery', 403);
+    await blockPeer(req.user!.userId, party.peerUserId);
+    res.json({ success: true, data: { closed: true, blockedByMe: true } });
+  })
+);
+
+router.delete(
+  '/:id/block',
+  asyncHandler(async (req: Request, res: Response) => {
+    const party = await chatRoleFor(String(req.params.id), req.user!.userId);
+    if (!party?.peerUserId) throw new AppError('You are not part of this delivery', 403);
+    await prisma.userBlock.deleteMany({ where: { blockerId: req.user!.userId, blockedId: party.peerUserId } });
+    const { blocked, byA } = await blockBetween(req.user!.userId, party.peerUserId);
+    res.json({ success: true, data: { closed: blocked, blockedByMe: byA } });
   })
 );
 

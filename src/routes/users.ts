@@ -8,6 +8,7 @@ import { validate } from '../middleware/validate';
 import { emailConfirmSchema, emailStartSchema, updateProfileSchema, updateSettingsSchema } from '../schemas';
 import { createOTP, verifyOTP } from '../lib/otp';
 import { sendOtpEmail } from '../lib/email';
+import { deleteAccount } from '../lib/deleteAccount';
 
 const router = Router();
 
@@ -217,27 +218,10 @@ router.patch(
 router.delete(
   '/',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.userId;
-
-    // Play/NDPA-compliant deletion: strip personal data and deactivate.
-    // Delivery/payment records stay (bookkeeping + dispute resolution, per
-    // the privacy policy) but are no longer linked to a reachable identity.
-    await prisma.$transaction([
-      prisma.savedLocation.deleteMany({ where: { userId } }),
-      prisma.user.update({
-        where: { id: userId },
-        data: {
-          email: null,
-          phone: null,
-          firstName: 'Deleted',
-          lastName: 'User',
-          avatarUrl: null,
-          passwordHash: null,
-          isActive: false,
-        },
-      }),
-    ]);
-
+    // What goes and what stays: lib/deleteAccount.ts. With money still in the account the first
+    // request is answered with the amount; the app asks, and sends it again with ?anyway=1.
+    const result = await deleteAccount(req.user!.userId, req.query.anyway === '1');
+    if (!result.deleted) return res.status(409).json({ success: false, code: result.code, message: result.message });
     res.json({ success: true, message: 'Account deleted' });
   })
 );

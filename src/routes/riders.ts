@@ -17,6 +17,9 @@ import { requestWithdrawal, withdrawalStatus } from '../lib/withdrawals';
 import { paystackReady, resolveAccountName } from '../lib/paystackTransfers';
 import { payBase, riderShareFor, riderShareOf } from '../lib/commission';
 import { commissionWaivedAt, rewardRiderForDelivery } from '../lib/promotions';
+import { isReviewUser, reviewIds } from '../lib/reviewAccounts';
+import { blockedWith } from '../lib/blocks';
+import { removePhotos } from '../lib/photoStore';
 import { ninFacts, requireNin } from '../lib/ninGate';
 import { VEHICLE_NAMES, isVehicle, type Vehicle } from '../lib/pricing';
 import { REPORT_LINK_MINUTES, paidHistory, reportToken } from '../lib/earningsReport';
@@ -138,6 +141,7 @@ router.get(
     const profile = await getRiderProfile(req.user!.userId);
     if (!profile) throw new AppError('Not a rider account', 403);
     if (!profile.isApproved) return res.json({ success: true, data: [] });
+    const review = await isReviewUser(profile.userId);
 
     const orders = await prisma.delivery.findMany({
       where: {
@@ -146,6 +150,9 @@ router.get(
         // Only orders for the vehicle this rider drives: the customer chose it, and paid for it.
         riderType: profile.vehicleType,
         NOT: { declinedRiderIds: { has: profile.id } },
+        // Nobody this rider has blocked or been blocked by. A store reviewer's test orders and real
+        // orders are kept apart (lib/reviewAccounts.ts).
+        customerId: review ? { in: await reviewIds() } : { notIn: [...(await blockedWith(profile.userId)), ...(await reviewIds())] },
       },
       orderBy: { createdAt: 'desc' },
       take: 50,
@@ -158,9 +165,9 @@ router.get(
     // payment record at this point, and "not marked" cannot be asked of a record that is not there.)
     const direct = orders.some((o) => isPayRider(o));
     const standing = direct ? await riderStanding(req.user!.userId, profile.id) : null;
-    const takes = !!standing && takesPayRider(standing);
+    const takes = review || (!!standing && takesPayRider(standing));
     // On a no-commission day (lib/promotions.ts) nothing will be taken, so no wallet balance is needed.
-    const waived = direct ? await commissionWaivedAt(new Date()).catch(() => false) : false;
+    const waived = review || (direct ? await commissionWaivedAt(new Date()).catch(() => false) : false);
 
     const shown = orders
       .filter((o) => !isPayRider(o) || takes)
@@ -563,6 +570,10 @@ router.post(
     // Readings belong to these photos only: an older app sends none, and the last ones must not linger.
     const readings = photoReadings ?? Prisma.DbNull;
 
+    const before = await prisma.riderVerification.findUnique({
+      where: { riderProfileId: profile.id },
+      select: { idFrontUrl: true, idBackUrl: true, selfieUrl: true, permitUrl: true, vehiclePhotoUrl: true },
+    });
     const verification = await prisma.riderVerification.upsert({
       where: { riderProfileId: profile.id },
       create: { riderProfileId: profile.id, status: 'PENDING', submittedAt: new Date(), ...body, photoReadings: readings } as any,
@@ -584,6 +595,8 @@ router.post(
     // Check the documents in the background; the admin sees the result on the rider's page. Plainly
     // wrong documents are sent straight back to the rider instead (lib/documentCheck).
     queueDocumentCheck(profile.id, { fresh: true });
+    // ID photos that have just been replaced are not kept. (One that was sent again is still in use.)
+    if (before) void removePhotos(Object.values(before)).catch(() => {});
 
     res.status(201).json({ success: true, data: { status: 'PENDING', verification: forRiderApp(verification) } });
   })

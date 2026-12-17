@@ -7,6 +7,8 @@ import { AuthPayload } from '../middleware/auth';
 import { DISTANCE_FRESH_FOR, kmBetween, positionOf } from '../lib/riderPosition';
 import { PAY_AS_YOU_GO, RECIPIENT, SENDER, isPayRider, payerOf } from '../lib/payMarks';
 import { payBase, riderShareOf } from '../lib/commission';
+import { isReviewUser, reviewIds } from '../lib/reviewAccounts';
+import { blockedWith } from '../lib/blocks';
 
 let io: SocketIOServer;
 
@@ -105,18 +107,28 @@ export function initializeSocketIO(httpServer: HttpServer) {
       cb?.({ online: ids.filter((id) => isUserOnline(id)), adminsOnline: isAnyAdminOnline() });
     });
 
-    // ─── CUSTOMER: Subscribe to delivery tracking ─────
-    socket.on('delivery:subscribe', (deliveryId: string) => {
-      socket.join(`delivery:${deliveryId}`);
-      console.log(`[Socket] ${userId} subscribed to delivery:${deliveryId}`);
+    // ─── A DELIVERY'S LIVE UPDATES AND CHAT ───────────
+    // Only its customer, its rider and staff may join: the chat messages arrive here.
+    // `following`: what this phone still wants, so that leaving while the check runs is respected.
+    const following = new Set<string>();
+    socket.on('delivery:subscribe', async (deliveryId: string) => {
+      const id = String(deliveryId);
+      following.add(id);
+      try {
+        const d = await prisma.delivery.findUnique({ where: { id }, select: { customerId: true, rider: { select: { userId: true } } } });
+        if (!d || (d.customerId !== userId && d.rider?.userId !== userId && role !== 'ADMIN')) return;
+        if (following.has(id)) socket.join(`delivery:${id}`);
+      } catch {}
     });
 
     socket.on('delivery:unsubscribe', (deliveryId: string) => {
+      following.delete(String(deliveryId));
       socket.leave(`delivery:${deliveryId}`);
     });
 
     // Relay typing indicator to the other party in the delivery room.
     socket.on('delivery:typing', (deliveryId: string) => {
+      if (!socket.rooms.has(`delivery:${deliveryId}`)) return;
       socket.to(`delivery:${deliveryId}`).emit('delivery:typing', { deliveryId, userId });
     });
 
@@ -191,11 +203,22 @@ export function emitSupportMessage(chatId: string, message: any) {
   io.to(`support:${chatId}`).emit('support:message', message);
 }
 
-// ─── HELPER: Broadcast to all connected riders ──────────
+// ─── HELPER: Tell the connected riders' apps that an order is waiting ──
+// A reviewer's test order is told to the review rider only, and the other way round
+// (lib/reviewAccounts.ts).
 
-export function emitToRiders(event: string, data: any) {
+export async function announceOrder(customerId: string, order: Record<string, unknown>) {
   if (!io) return;
-  io.to('riders').emit(event, data);
+  const review = (await reviewIds().catch(() => [] as string[])).map((id) => `user:${id}`);
+  if (await isReviewUser(customerId).catch(() => false)) io.to(review).emit('rider:newDelivery', order);
+  else io.to('riders').except(review).emit('rider:newDelivery', order);
+}
+
+// ─── HELPER: End every live connection of one person ────
+
+export function signOutEverywhere(userId: string) {
+  if (!io) return;
+  io.in(`user:${userId}`).disconnectSockets(true);
 }
 
 // ─── HELPER: Send notification to specific user ─────────
@@ -240,11 +263,15 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
   const delivery = await prisma.delivery.findUnique({ where: { id: deliveryId }, include: { payment: { select: { metadata: true } } } });
   if (!delivery || delivery.status !== 'FINDING_RIDER') return;
 
+  const review = await isReviewUser(delivery.customerId);
   let riders = await prisma.riderProfile.findMany({
     where: {
       availability: 'ONLINE',
       isApproved: true,
       vehicleType: delivery.riderType,
+      // Not someone who blocked this customer, or was blocked by them; and a reviewer's test order
+      // rings the review rider only.
+      userId: review ? { in: await reviewIds() } : { notIn: [...(await blockedWith(delivery.customerId)), ...(await reviewIds())] },
     },
     select: { id: true, userId: true, currentLat: true, currentLng: true, lastLocationAt: true },
     take: 50,
@@ -252,7 +279,7 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
   // An order the customer pays the rider for is only for riders who chose to be paid that way
   // (lib/riderWallet.ts); the others are not shown it, so they are not told of it either.
   const direct = isPayRider(delivery);
-  if (direct && riders.length) {
+  if (direct && riders.length && !review) {
     const taking = await prisma.fundedWallet.findMany({
       where: { defaultTiming: PAY_AS_YOU_GO, userId: { in: riders.map((r) => r.userId) } },
       select: { userId: true },
@@ -290,7 +317,8 @@ export async function notifyRidersOfNewDelivery(deliveryId: string) {
     });
   }
 
-  // The admin console also needs to know an order is waiting for a rider.
+  // The admin console also needs to know an order is waiting for a rider (a reviewer's test is not one).
+  if (review) return;
   await notifyAdmins({
     type: 'ORDER',
     title: 'New Order Created',

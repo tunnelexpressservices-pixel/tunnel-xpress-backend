@@ -152,6 +152,12 @@ export const pricingIssueSchema = z.object({
   comment: z.string().trim().max(600).optional(),
 });
 
+export const reportPersonSchema = z.object({
+  reason: z.enum(['ABUSE', 'THREAT', 'SCAM', 'OTHER']),
+  comment: z.string().trim().max(600).optional(),
+  block: z.boolean().optional(),
+});
+
 export const rateDeliverySchema = z.object({
   score: z.number().int().min(1).max(5),
   comment: z.string().optional(),

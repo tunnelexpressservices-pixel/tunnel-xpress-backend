@@ -1,5 +1,6 @@
 import prisma from './prisma';
 import { AppError } from './errors';
+import { cleanWords } from './language';
 
 export type RatingKind = 'RIDER' | 'CUSTOMER' | 'APP';
 
@@ -44,7 +45,7 @@ export async function submitRating(opts: {
   comment?: string | null;
 }) {
   const { kind, raterId, score } = opts;
-  const comment = opts.comment?.toString().trim() || null;
+  const comment = cleanWords(opts.comment?.toString().trim() ?? '') || null;
   if (!Number.isInteger(score) || score < 1 || score > 5) {
     throw new AppError('Score must be a whole number from 1 to 5', 400);
   }

@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import prisma from '../lib/prisma';
+import { reviewIds } from '../lib/reviewAccounts';
 import { AppError } from '../lib/errors';
 import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate, requireRole } from '../middleware/auth';
@@ -103,17 +104,19 @@ router.get(
   '/overview',
   asyncHandler(async (_req: Request, res: Response) => {
     const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000);
+    // Orders made by the app stores' reviewers are tests, not work for staff (lib/reviewAccounts.ts).
+    const real = { customerId: { notIn: await reviewIds() } };
     const [requests, pending, availableRiders, active, delayed, live] = await Promise.all([
       prisma.delivery.findMany({
-        where: { status: 'FINDING_RIDER', riderId: null },
+        where: { status: 'FINDING_RIDER', riderId: null, ...real },
         orderBy: { createdAt: 'asc' },
         take: 10,
         include: { customer: { select: { firstName: true, lastName: true } }, payment: { select: { status: true, metadata: true } } },
       }),
-      prisma.delivery.count({ where: { status: 'FINDING_RIDER' } }),
+      prisma.delivery.count({ where: { status: 'FINDING_RIDER', ...real } }),
       prisma.riderProfile.count({ where: { availability: 'ONLINE', isApproved: true } }),
       prisma.delivery.count({ where: { status: { in: [...ACTIVE_STATUSES] } } }),
-      prisma.delivery.count({ where: { status: 'FINDING_RIDER', createdAt: { lt: tenMinAgo } } }),
+      prisma.delivery.count({ where: { status: 'FINDING_RIDER', createdAt: { lt: tenMinAgo }, ...real } }),
       prisma.delivery.findMany({
         where: { status: { in: [...ACTIVE_STATUSES] } },
         orderBy: { assignedAt: 'desc' },

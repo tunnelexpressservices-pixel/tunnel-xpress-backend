@@ -793,6 +793,19 @@ model PromoBanner {
 }
 
 // ─── DELIVERY CHAT (customer ↔ assigned rider) ──────────
+// One person blocked another from the delivery chat (src/lib/blocks.ts): no more messages between
+// them, and no new order puts them together. Works both ways whoever did the blocking.
+model UserBlock {
+  id        String   @id @default(uuid())
+  blockerId String
+  blockedId String
+  createdAt DateTime @default(now())
+
+  @@unique([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("user_blocks")
+}
+
 model DeliveryMessage {
   id         String   @id @default(uuid())
   deliveryId String

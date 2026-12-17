@@ -28,6 +28,7 @@ import { AppError } from './errors';
 import { config } from '../config';
 import { riderShareOf } from './commission';
 import { commissionWaivedAt } from './promotions';
+import { isReviewUser } from './reviewAccounts';
 import { QUICK_AMOUNTS, ensureWallet, naira } from './customerWallet';
 import { DAILY_PAYMENT, IS_PAY_RIDER, PAY_AS_YOU_GO, PAY_RIDER, metaOf } from './payMarks';
 import { emitNotification } from '../socket';
@@ -133,6 +134,7 @@ export async function assertCanTake(rider: { id: string; userId: string }, order
   if (!config.payRider.enabled) {
     throw new AppError(by === 'rider' ? 'This order is no longer available.' : 'Orders paid to the rider directly are switched off.', 400);
   }
+  if (await isReviewUser(rider.userId)) return; // a store reviewer's test: no wallet needed
   const standing = await riderStanding(rider.userId, rider.id);
   if (standing.option !== PAY_AS_YOU_GO) {
     throw new AppError(
@@ -164,7 +166,8 @@ export async function chargeCommission(delivery: { id: string; orderTag: string;
   const now = new Date();
   // "Zero Commission Weekend" (lib/promotions.ts): a trip completed on such a day is recorded as
   // settled with nothing taken. Judged by when it was delivered, so the safety net below agrees.
-  const waived = await commissionWaivedAt(delivery.deliveredAt ?? now).catch(() => false);
+  const review = await isReviewUser(riderUserId).catch(() => false);
+  const waived = review || (await commissionWaivedAt(delivery.deliveredAt ?? now).catch(() => false));
   const fee = waived ? 0 : commissionOf(delivery.totalFee);
   let balance = 0;
   try {
@@ -196,6 +199,7 @@ export async function chargeCommission(delivery: { id: string; orderTag: string;
     throw err;
   }
 
+  if (review) return 0;
   if (waived) {
     emitNotification(riderUserId, {
       type: 'PAYMENT',
