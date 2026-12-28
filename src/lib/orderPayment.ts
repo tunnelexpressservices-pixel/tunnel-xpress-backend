@@ -458,10 +458,51 @@ export async function closeUnansweredOrders(now = Date.now()): Promise<number> {
   return closed;
 }
 
+/**
+ * When the checks below are worth running. The database is billed by the hour it is awake and goes
+ * to sleep after five quiet minutes, so a check every 30 seconds around the clock is never free: in
+ * December 2026 it used up the whole monthly allowance and took sign-in down with it. The checks
+ * therefore read the database only when there can be something to do:
+ *  - something was changed through the API since they last ran (noteChange, called from app.ts);
+ *  - an order is waiting on a time limit (a rider for a payment, or an unpaid order for a rider);
+ *  - nothing has run for QUIET_CHECK_MS: a safety net, and what gives out the weekly reward.
+ */
+const QUIET_CHECK_MS = 3 * 60 * 60_000;
+/** A change is checked again for this long, as its request may still be at work when a check runs. */
+const SETTLE_MS = 60_000;
+let lastChange = 0;
+let lastRun = 0; // 0: the first check after a start always runs
+let ordersWaiting = false;
+
+/** A request that may change something has come in. */
+export function noteChange() {
+  lastChange = Date.now();
+}
+
+export function checksDue(now = Date.now()): boolean {
+  return ordersWaiting || lastRun === 0 || now - lastRun >= QUIET_CHECK_MS || lastRun <= lastChange + SETTLE_MS;
+}
+
+/** Is any order still inside one of the time limits above? */
+async function anyOrderWaiting(): Promise<boolean> {
+  const one = await prisma.delivery.findFirst({
+    where: {
+      OR: [
+        { ...UNPAID, status: 'RIDER_ASSIGNED' },
+        { status: 'FINDING_RIDER', riderId: null, OR: [UNPAID, { paidAt: null, ...IS_PAY_RIDER }] },
+      ],
+    },
+    select: { id: true },
+  });
+  return !!one;
+}
+
 let running = false;
-async function tick() {
-  if (running) return;
+/** One round of the checks, if there can be anything to do. Says whether it ran. */
+export async function runOrderChecks(): Promise<boolean> {
+  if (running || !checksDue()) return false;
   running = true;
+  const startedAt = Date.now();
   try {
     await releaseLapsedHolds();
     await closeUnansweredOrders();
@@ -470,15 +511,18 @@ async function tick() {
     await releaseAbandonedHolds();
     // The weekly Top Rider Reward: does nothing unless that promotion is on and a week has just ended.
     await awardTopRider(emitNotification);
+    ordersWaiting = await anyOrderWaiting();
+    lastRun = startedAt;
   } catch (err) {
-    console.error('[order payment] timer failed:', (err as Error).message);
+    console.error('[order payment] timer failed:', (err as Error).message); // tried again at the next tick
   } finally {
     running = false;
   }
+  return true;
 }
 
 /** Started once with the server. */
 export function startOrderPaymentChecks() {
-  setInterval(tick, 30_000).unref();
-  setTimeout(tick, 15_000).unref();
+  setInterval(runOrderChecks, 30_000).unref();
+  setTimeout(runOrderChecks, 15_000).unref();
 }

@@ -26,6 +26,7 @@ import bankRoutes from './routes/banks';
 import geocodeRoutes from './routes/geocode';
 import { referralPage, reports } from './routes/public';
 import { roadDistanceState } from './lib/roadDistance';
+import { noteChange } from './lib/orderPayment';
 import { verifyEmailTransport, sendEmail, lastEmailFailure } from './lib/email';
 
 const app = express();
@@ -69,6 +70,12 @@ app.use('/api/', limiter);
 app.use('/api/auth/', authLimiter);
 
 // ─── BODY PARSING ───────────────────────────────────────
+
+// Tells the order timers there may be something to check (they leave the database asleep otherwise).
+app.use('/api/', (req, _res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') noteChange();
+  next();
+});
 
 // Paystack webhook needs raw body for signature verification
 app.post('/api/webhooks/paystack', express.raw({ type: 'application/json' }), handlePaystackWebhook);
