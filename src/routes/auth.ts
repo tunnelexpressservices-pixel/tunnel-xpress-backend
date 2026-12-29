@@ -511,7 +511,13 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const { refreshToken } = req.body;
 
-    const decoded = verifyRefreshToken(refreshToken);
+    // 401, not 500: the apps sign a person out only on a clear "this sign-in is over".
+    let decoded: ReturnType<typeof verifyRefreshToken>;
+    try {
+      decoded = verifyRefreshToken(refreshToken);
+    } catch {
+      throw new AppError('Your session has ended. Please sign in again.', 401);
+    }
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       select: { id: true, role: true, isActive: true },

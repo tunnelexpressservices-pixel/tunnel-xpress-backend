@@ -13,6 +13,7 @@ import { DISTANCE_FRESH_FOR, MAP_FRESH_FOR, kmBetween, positionOf } from '../lib
 import { NOT_PAID_YET, assignRider, payFacts } from '../lib/orderPayment';
 import { DEFAULT_REJECTION, openNin } from '../lib/identity';
 import { getSettings, saveSettings } from '../lib/settings';
+import { ninStatusOf } from '../lib/ninGate';
 import { PRICING_LIMITS, VEHICLE_NAMES } from '../lib/pricing';
 import { roadsAnswer } from '../lib/roadDistance';
 import { awardTopRider, describePromotions, isPromoId } from '../lib/promotions';
@@ -106,7 +107,7 @@ router.get(
     const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000);
     // Orders made by the app stores' reviewers are tests, not work for staff (lib/reviewAccounts.ts).
     const real = { customerId: { notIn: await reviewIds() } };
-    const [requests, pending, availableRiders, active, delayed, live] = await Promise.all([
+    const [requests, pending, availableRiders, active, delayed, live, ridersToApprove, ninsToApprove] = await Promise.all([
       prisma.delivery.findMany({
         where: { status: 'FINDING_RIDER', riderId: null, ...real },
         orderBy: { createdAt: 'asc' },
@@ -127,6 +128,8 @@ router.get(
           payment: { select: { status: true, metadata: true } },
         },
       }),
+      prisma.riderVerification.count({ where: { status: { notIn: ['APPROVED', 'REJECTED'] }, riderProfile: { isApproved: false } } }),
+      prisma.customerVerification.count({ where: { status: 'PENDING', user: { role: 'RIDER' } } }),
     ]);
 
     res.json({
@@ -147,7 +150,7 @@ router.get(
           // true: the customer pays the rider on delivery, not the app
           payRider: payFacts(d).payRider,
         })),
-        counts: { pending, available: availableRiders, active, delayed },
+        counts: { pending, available: availableRiders, active, delayed, ridersToApprove, ninsToApprove },
         liveDeliveries: live.map((d) => ({
           id: d.id,
           orderTag: d.orderTag,
@@ -422,6 +425,7 @@ router.patch(
 router.get(
   '/riders',
   asyncHandler(async (_req: Request, res: Response) => {
+    const { nin: ninRule } = await getSettings();
     const [total, signups, online, offline, busy, riders] = await Promise.all([
       prisma.riderProfile.count(),
       prisma.riderProfile.findMany({ where: { createdAt: { gte: SIXTY_DAYS_AGO() } }, select: { createdAt: true } }),
@@ -432,7 +436,12 @@ router.get(
         orderBy: { createdAt: 'desc' },
         take: 50,
         include: {
-          user: { select: { firstName: true, lastName: true, email: true, phone: true, isActive: true } },
+          user: {
+            select: {
+              firstName: true, lastName: true, email: true, phone: true, isActive: true,
+              identityCheck: { select: { status: true, ninLast4: true, attempts: true, submittedAt: true, rejectionReason: true } },
+            },
+          },
           earnings: { select: { amount: true } },
           verification: true,
         },
@@ -450,6 +459,10 @@ router.get(
         },
         riders: riders.map((r) => ({
           id: r.id,
+          userId: r.userId,
+          // Their NIN: approved separately from the documents, and needed too before they can go online.
+          nin: r.user.identityCheck ?? null,
+          ninNeeded: ninRule.riderGate !== 'off',
           name: fullName(r.user),
           email: r.user.email,
           phone: r.user.phone,
@@ -519,10 +532,13 @@ router.patch(
         data: { status: 'APPROVED', reviewedAt: new Date(), autoSentBack: 0, autoSentBackAt: null },
       }),
     ]);
+    const [{ nin }, ninStatus] = await Promise.all([getSettings(), ninStatusOf(rider.userId)]);
     emitNotification(rider.userId, {
       type: 'SYSTEM',
       title: 'Verification approved',
-      body: 'Your rider account has been approved. Go online to start receiving deliveries!',
+      body: nin.riderGate !== 'off' && ninStatus !== 'APPROVED'
+        ? 'Your documents have been approved. You can go online once your NIN is approved too.'
+        : 'Your rider account has been approved. Go online to start receiving deliveries!',
     });
     res.json({ success: true, data: { id: rider.id, verified: true } });
   })
