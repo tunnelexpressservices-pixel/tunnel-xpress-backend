@@ -23,7 +23,7 @@ const DEFAULT_RIDER_PROMOS = [
 // Customers. Also what app versions up to 1.1.3 receive (they ask without an
 // audience): with an empty list those versions show built-in placeholder offers.
 const DEFAULT_CUSTOMER_PROMOS = [
-  promo({ id: 'default-send', slug: 'send-a-package', title: 'Send a package across Lagos', subtitle: 'Book a rider and follow the delivery live on the map.', audience: 'CUSTOMER', ctaLabel: 'Order now', ctaDeepLink: '/delivery/pickup', linkUrl: '/delivery/pickup', priority: 100, sortOrder: 0 }),
+  promo({ id: 'default-send', slug: 'send-a-package', title: 'Send a package in Lagos', subtitle: 'Book a rider and follow the delivery live on the map.', audience: 'CUSTOMER', ctaLabel: 'Order now', ctaDeepLink: '/delivery/pickup', linkUrl: '/delivery/pickup', priority: 100, sortOrder: 0 }),
   promo({ id: 'default-customer-refer', slug: 'refer-earn', title: 'Refer & Earn ₦1,000', subtitle: 'Invite a friend — you both get ₦1,000 delivery credit after their first delivery.', audience: 'CUSTOMER', ctaLabel: 'Invite friends', ctaDeepLink: '/referrals', linkUrl: '/referrals', priority: 90, sortOrder: 1 }),
 ];
 

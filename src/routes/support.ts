@@ -5,8 +5,8 @@ import { asyncHandler } from '../lib/asyncHandler';
 import { authenticate } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { createChatSchema, sendMessageSchema } from '../schemas';
-import { emitSupportMessage, isAnyAdminInRoom, notifyAdmins } from '../socket';
 import { getSettings } from '../lib/settings';
+import { addUserMessage, GENERAL_SUBJECT, sendAsUser } from '../lib/supportTickets';
 
 const router = Router();
 
@@ -68,39 +68,49 @@ router.get(
   })
 );
 
+// ─── MY CONVERSATION ────────────────────────────────────
+// Everything this person and support have written, as one conversation, with the tickets it is
+// made of. The app shows only this (lib/supportTickets.ts says which ticket a message goes to).
+
+router.get(
+  '/thread',
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
+    const [tickets, latest] = await Promise.all([
+      prisma.supportChat.findMany({
+        where: { userId },
+        orderBy: { updatedAt: 'desc' },
+        select: { id: true, subject: true, status: true, createdAt: true, updatedAt: true },
+      }),
+      prisma.supportMessage.findMany({ where: { chat: { userId } }, orderBy: { createdAt: 'desc' }, take: 300 }),
+    ]);
+    res.json({ success: true, data: { tickets, messages: latest.reverse() } });
+  })
+);
+
+router.post(
+  '/messages',
+  validate(sendMessageSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
+    const { chat, message } = await sendAsUser(userId, req.body.content);
+    res.status(201).json({ success: true, data: { message, ticket: { id: chat.id, subject: chat.subject, status: chat.status, createdAt: chat.createdAt, updatedAt: chat.updatedAt } } });
+  })
+);
+
 // ─── CREATE SUPPORT CHAT ────────────────────────────────
+// Apps up to 1.2.1 call this each time "Live Chat" is opened and written in. A general message
+// continues the person's current ticket, so they get their conversation back too.
 
 router.post(
   '/',
   validate(createChatSchema),
   asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
     const { subject, message } = req.body;
-
-    const chat = await prisma.supportChat.create({
-      data: {
-        userId: req.user!.userId,
-        subject,
-        messages: {
-          create: {
-            senderId: req.user!.userId,
-            content: message,
-            isAgent: false,
-          },
-        },
-      },
-      include: {
-        messages: true,
-      },
-    });
-
-    notifyAdmins({
-      type: 'SYSTEM',
-      title: 'New Support Ticket',
-      body: 'A new support ticket has been created and needs attention.',
-      data: { chatId: chat.id },
-    }).catch(() => {});
-
-    res.status(201).json({ success: true, data: chat });
+    const { chat } = subject === GENERAL_SUBJECT ? await sendAsUser(userId, message) : await addUserMessage(userId, message, null, subject);
+    const messages = await prisma.supportMessage.findMany({ where: { chatId: chat.id }, orderBy: { createdAt: 'asc' } });
+    res.status(201).json({ success: true, data: { ...chat, messages } });
   })
 );
 
@@ -139,31 +149,7 @@ router.post(
       throw new AppError('This chat has been closed', 400);
     }
 
-    const message = await prisma.supportMessage.create({
-      data: {
-        chatId: req.params.chatId as string,
-        senderId: req.user!.userId,
-        content: req.body.content,
-        isAgent: false,
-      },
-    });
-
-    // Update chat timestamp
-    await prisma.supportChat.update({
-      where: { id: req.params.chatId as string },
-      data: { updatedAt: new Date() },
-    });
-
-    emitSupportMessage(req.params.chatId as string, message);
-    // Alert admins only when nobody from support is already in the chat.
-    if (!isAnyAdminInRoom(`support:${chat.id}`)) {
-      notifyAdmins({
-        type: 'SYSTEM',
-        title: 'New support message',
-        body: `${chat.subject}: ${String(req.body.content).slice(0, 80)}`,
-        data: { chatId: chat.id },
-      }).catch(() => {});
-    }
+    const { message } = await addUserMessage(req.user!.userId, req.body.content, chat);
 
     res.status(201).json({ success: true, data: message });
   })

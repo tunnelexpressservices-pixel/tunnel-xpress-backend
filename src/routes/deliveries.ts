@@ -520,7 +520,7 @@ router.post(
     const chat = open
       ? await prisma.supportChat.update({
           where: { id: open.id },
-          data: { updatedAt: new Date(), messages: { create: { senderId: userId, content, isAgent: false } } },
+          data: { status: 'OPEN', updatedAt: new Date(), messages: { create: { senderId: userId, content, isAgent: false } } },
           select: { id: true },
         })
       : await prisma.supportChat.create({
@@ -776,7 +776,7 @@ router.post(
     const open = await prisma.supportChat.findFirst({ where: { userId, subject, status: { not: 'CLOSED' } }, select: { id: true } });
     const message = { create: { senderId: userId, content, isAgent: false } };
     const chat = open
-      ? await prisma.supportChat.update({ where: { id: open.id }, data: { updatedAt: new Date(), messages: message }, select: { id: true } })
+      ? await prisma.supportChat.update({ where: { id: open.id }, data: { status: 'OPEN', updatedAt: new Date(), messages: message }, select: { id: true } })
       : await prisma.supportChat.create({ data: { userId, subject, messages: message }, select: { id: true } });
 
     if (block) await blockPeer(userId, party.peerUserId);
