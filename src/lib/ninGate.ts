@@ -2,6 +2,7 @@ import { Request } from 'express';
 import prisma from './prisma';
 import { AppError } from './errors';
 import { getSettings, type Gate } from './settings';
+import { isReviewUser } from './reviewAccounts';
 
 /**
  * Who must have a verified NIN before they can work or order (owner's decision, 12 December 2026:
@@ -13,6 +14,9 @@ import { getSettings, type Gate } from './settings';
  *   'new'  only people whose app can send a NIN. App versions made before the NIN screens cannot,
  *          so holding their users back would lock them out with no way in; they are let through.
  *   'all'  everybody, once the new app is the one people have.
+ *
+ * The app stores' own test accounts are let through (lib/reviewAccounts.ts): a reviewer has no NIN
+ * to give, and those accounts only ever see each other's orders. Apple is told so in the review notes.
  */
 
 /** The app says what it can do in this header; versions made before 13 December 2026 send nothing. */
@@ -33,8 +37,8 @@ export async function ninStatusOf(userId: string): Promise<NinStatus> {
 
 /** For the apps: where this person's NIN stands, and whether it is holding them back right now. */
 export async function ninFacts(req: Request, userId: string, who: 'rider' | 'customer') {
-  const [{ nin }, status] = await Promise.all([getSettings(), ninStatusOf(userId)]);
-  const required = applies(who === 'rider' ? nin.riderGate : nin.customerGate, req);
+  const [{ nin }, status, reviewer] = await Promise.all([getSettings(), ninStatusOf(userId), isReviewUser(userId)]);
+  const required = !reviewer && applies(who === 'rider' ? nin.riderGate : nin.customerGate, req);
   return { status, required, blocked: required && status !== 'APPROVED' };
 }
 
@@ -55,6 +59,7 @@ const WORDS: Record<'rider' | 'customer', Record<Exclude<NinStatus, 'APPROVED'>,
 export async function requireNin(req: Request, userId: string, who: 'rider' | 'customer'): Promise<void> {
   const { nin } = await getSettings();
   if (!applies(who === 'rider' ? nin.riderGate : nin.customerGate, req)) return;
+  if (await isReviewUser(userId)) return;
   const status = await ninStatusOf(userId);
   if (status !== 'APPROVED') throw new AppError(WORDS[who][status], 403);
 }
